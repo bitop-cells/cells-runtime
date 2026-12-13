@@ -7,7 +7,7 @@ fn limits(host: &str, cpu: &str, memory: &str, swap: &str) -> Result<Resources> 
     let mut next = || fields.next()?.parse::<u64>().ok().filter(|n| *n > 0);
     let quota = next().ok_or_else(invalid)?;
     let period = next().ok_or_else(invalid)?;
-    if fields.next().is_some() || quota % period != 0 || swap.trim() != "0" {
+    if fields.next().is_some() || !quota.is_multiple_of(period) || swap.trim() != "0" {
         return Err(invalid());
     }
     let bytes = memory.trim().parse::<u64>().map_err(|_| invalid())?;
@@ -49,15 +49,21 @@ pub(super) fn hardware(host: &str) -> Option<Value> {
     if host != "bitop-spark" {
         return None;
     }
-    let cpus = fs::read_to_string("/proc/cpuinfo")
-        .ok()?
+    readings(
+        &fs::read_to_string("/proc/cpuinfo").ok()?,
+        &fs::read_to_string("/proc/meminfo").ok()?,
+        &fs::read_to_string("/sys/block/nvme0n1/size").ok()?,
+    )
+}
+
+fn readings(cpuinfo: &str, memory: &str, size: &str) -> Option<Value> {
+    let cpus = cpuinfo
         .lines()
         .filter(|l| {
             l.split_once(':')
                 .is_some_and(|(k, _)| k.trim() == "processor")
         })
         .count();
-    let memory = fs::read_to_string("/proc/meminfo").ok()?;
     let kib = memory
         .lines()
         .find_map(|l| l.strip_prefix("MemTotal:"))?
@@ -65,11 +71,7 @@ pub(super) fn hardware(host: &str) -> Option<Value> {
         .next()?
         .parse::<u64>()
         .ok()?;
-    let sectors = fs::read_to_string("/sys/block/nvme0n1/size")
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()?;
+    let sectors = size.trim().parse::<u64>().ok()?;
     let bytes = sectors.checked_mul(512)?;
     (cpus > 0 && kib >= 1024 && bytes > 0).then(|| {
         json!({
@@ -114,5 +116,26 @@ fn only_the_signed_spark_profile_expands_admission() {
         (spark, "800001 100000", "25769803776", "0"),
     ] {
         assert!(limits(host, cpu, mem, swap).is_err());
+    }
+}
+
+#[test]
+fn hardware_is_optional_and_independent_of_pool() {
+    let cpu = "processor : 0\nmodel name: test\nprocessor\t: 1";
+    let mem = "MemTotal: 127597620 kB\nMemFree: 1234 kB";
+    assert_eq!(
+        readings(cpu, mem, "8001573552\n").unwrap(),
+        json!({
+            "online_cpus":2, "memory_mib":124607, "nvme_bytes":4096805658624_u64
+        })
+    );
+    assert!(hardware("other").is_none());
+    for (c, m, s) in [
+        ("", mem, "32"),
+        (cpu, "", "32"),
+        (cpu, mem, "0"),
+        (cpu, mem, "18446744073709551615"),
+    ] {
+        assert!(readings(c, m, s).is_none());
     }
 }
