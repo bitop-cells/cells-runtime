@@ -32,15 +32,7 @@ fn number(s: &str) -> Result<u64> {
     s.parse().ok().filter(|v| *v <= MAX).ok_or_else(invalid)
 }
 fn path(name: &str) -> Result<PathBuf> {
-    if name.is_empty()
-        || name.len() > 128
-        || name.starts_with('.')
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-    {
-        return Err(invalid());
-    }
+    let name = crate::filename::basename(name).ok_or_else(invalid)?;
     Ok(Path::new(if Path::new("/dev/vdb").exists() {
         "/work/data"
     } else {
