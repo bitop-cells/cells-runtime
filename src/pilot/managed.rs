@@ -158,6 +158,14 @@ impl Pilot {
         }
         Ok(json!({"id":self.id,"state":"deleted","disk_removed":true,"unit_removed":true}))
     }
+    fn newly_created(&self) -> Result<Value> {
+        let result = self.observed()?;
+        if now()? >= self.record().expires_at {
+            self.begin_delete()?;
+            return Err(err("lease expired during creation"));
+        }
+        Ok(result)
+    }
     fn observed(&self) -> Result<Value> {
         let mut view = self.status()?;
         self.record().describe(&mut view);
@@ -450,6 +458,9 @@ fn create(base: &Path, spec: Launch, source: Option<&Path>) -> Result<Pilot> {
         File::open(&disk)?.sync_all()?;
         checked(Command::new("/usr/bin/mkfifo").arg(dir.join("serial.in")))?;
         persist(&dir, cell.record())?;
+        if now()? >= expires_at {
+            return Err(err("lease expired during disk preparation"));
+        }
         fs::rename(&dir, cell.dir())?;
         File::open(base)?.sync_all()
     })();
@@ -732,7 +743,7 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
                 s.spec,
                 Some(&base.join("snapshots").join(snap).join("scratch.ext4")),
             )?
-            .observed()
+            .newly_created()
         }
         [cmd @ ("create" | "run"), name, flags @ ..] => {
             let spec = Launch::parse(name, flags).map_err(err)?;
@@ -742,7 +753,7 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
                     io::Error::other(format!("{} boot failed; inspect list: {e}", cell.id))
                 })
             } else {
-                cell.observed()
+                cell.newly_created()
             }
         }
         [cmd, reference, rest @ ..] if reference.starts_with("c-") => {
