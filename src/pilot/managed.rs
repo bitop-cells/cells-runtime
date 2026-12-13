@@ -1,0 +1,624 @@
+//! One operator, one local store. All mutations and admission decisions serialize here.
+use super::*;
+use cells_core::{
+    Resources,
+    compute::{Launch, POOL, label},
+};
+use serde::{Deserialize, Serialize};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|x| x.as_secs())
+        .map_err(|_| err("clock unavailable"))
+}
+const GIB: u64 = 1 << 30;
+const OWNED: [&str; 7] = [
+    "id",
+    "config.json",
+    "scratch.ext4",
+    "serial.in",
+    "serial.out",
+    "network.ready",
+    "record.json",
+];
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Record {
+    id: String,
+    spec: Launch,
+    expires_at: u64,
+    generation: u64,
+}
+
+impl Record {
+    pub(super) fn limits(&self) -> Result<(u32, u32, u64, u64, bool)> {
+        let r = self.spec.cost();
+        let left = self.expires_at.saturating_sub(now()?);
+        if left < 3 {
+            return Err(err("lease expired or too short to boot"));
+        }
+        Ok((
+            r.vcpu,
+            r.memory_mib,
+            u64::from(r.scratch_gib) * GIB,
+            left,
+            self.spec.network == "private",
+        ))
+    }
+    pub(super) fn configure(&self, assets: &Path, config: &mut Value) {
+        let r = self.spec.resources;
+        config["machine-config"] = json!({"vcpu_count":r.vcpu,"mem_size_mib":r.memory_mib});
+        if self.spec.image == "ubuntu:24.04" {
+            config["drives"].as_array_mut().unwrap().push(json!({"drive_id":"ubuntu","path_on_host":assets.join("ubuntu.gz"),"is_root_device":false,"is_read_only":true}));
+        }
+        if self.spec.network == "private" {
+            config["network-interfaces"] = json!([{"iface_id":"eth0","guest_mac":"02:fc:00:00:00:02","host_dev_name":"celltap"}]);
+        }
+    }
+    pub(super) fn describe(&self, report: &mut Value) {
+        let r = self.spec.resources;
+        let fields = json!({"id":self.id,"name":self.spec.name,"image":self.spec.image,"generation":self.generation,"vcpu":r.vcpu,"memory_mib":r.memory_mib,"disk_mib":r.scratch_gib*1024,"expires_at":self.expires_at,"network":self.spec.network,"max_run_seconds":self.spec.lease_seconds});
+        report
+            .as_object_mut()
+            .unwrap()
+            .extend(fields.as_object().unwrap().clone());
+    }
+}
+
+fn persist(dir: &Path, r: &Record) -> Result<()> {
+    let tmp = dir.join("record.tmp");
+    let mut f = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(&serde_json::to_vec(r)?)?;
+    f.sync_all()?;
+    fs::rename(tmp, dir.join("record.json"))?;
+    File::open(dir)?.sync_all()
+}
+fn managed_id(id: &str) -> bool {
+    id.strip_prefix("c-").is_some_and(valid)
+}
+fn load(base: &Path, id: &str) -> Result<Pilot> {
+    if !managed_id(id) {
+        return Err(err("expected full managed Cell ID"));
+    }
+    let dir = base.join(id);
+    if dir.canonicalize()? != dir {
+        return Err(err("unexpected Cell path"));
+    }
+    let r: Record = serde_json::from_slice(&fs::read(dir.join("record.json"))?)?;
+    r.spec.validate().map_err(err)?;
+    if r.id != id || fs::read_to_string(dir.join("id"))? != id {
+        return Err(err("Cell identity mismatch"));
+    }
+    Ok(Pilot {
+        base: base.into(),
+        id: id.into(),
+        record: Some(r),
+    })
+}
+fn inventory(base: &Path) -> Result<Vec<Pilot>> {
+    let mut items = Vec::new();
+    for e in fs::read_dir(base)? {
+        let n = e?.file_name();
+        let id = n.to_string_lossy();
+        if id.starts_with("c-") {
+            items.push(load(base, &id)?)
+        }
+    }
+    items.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(items)
+}
+
+impl Pilot {
+    fn record(&self) -> &Record {
+        self.record.as_ref().expect("managed Cell")
+    }
+    fn deleting(&self) -> bool {
+        self.dir().join("deleting").exists()
+    }
+    fn begin_delete(&self) -> Result<Value> {
+        File::create(self.dir().join("deleting"))?.sync_all()?;
+        File::open(self.dir())?.sync_all()?;
+        self.delete()
+    }
+    pub(super) fn finish_delete(&self) -> Result<Value> {
+        if !self.deleting() || !self.absent()? || load(&self.base, &self.id)?.id != self.id {
+            return Err(err("cannot verify teardown"));
+        }
+        let dir = self.dir();
+        check_files(&dir)?;
+        let target = self.base.join(format!("gc-{}", self.id));
+        if target.try_exists()? {
+            return Err(err("pending cleanup"));
+        }
+        fs::rename(&dir, &target)?;
+        File::open(&self.base)?.sync_all()?;
+        cleanup(&target)?;
+        File::open(&self.base)?.sync_all()?;
+        if dir.try_exists()? || target.try_exists()? || !self.absent()? {
+            return Err(err("teardown incomplete"));
+        }
+        Ok(json!({"id":self.id,"state":"deleted","disk_removed":true,"unit_removed":true}))
+    }
+    fn observed(&self) -> Result<Value> {
+        let mut view = self.status()?;
+        self.record().describe(&mut view);
+        if self.deleting() {
+            view["state"] = json!("deleting")
+        }
+        Ok(view)
+    }
+    fn boot(&mut self) -> Result<Value> {
+        let dir = self.dir();
+        if self.deleting() || !self.absent()? {
+            return Err(err("not stopped"));
+        }
+        let r = self.record.as_mut().unwrap();
+        r.generation += 1;
+        persist(&dir, r)?;
+        self.start()?;
+        self.observed()
+    }
+}
+
+// Interrupted stages have never booted. GC directories are renamed only after
+// verifying unit absence. Never recursively erase unknown entries.
+fn check_files(dir: &Path) -> Result<()> {
+    if dir.canonicalize()? != dir {
+        return Err(err("unsafe path"));
+    }
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        let name = e.file_name();
+        let n = name.to_string_lossy();
+        if (!OWNED.contains(&n.as_ref()) && n != "record.tmp" && n != "deleting")
+            || e.file_type()?.is_dir()
+        {
+            return Err(err("unknown Cell residue; operator inspection required"));
+        }
+    }
+    Ok(())
+}
+fn cleanup(dir: &Path) -> Result<()> {
+    check_files(dir)?;
+    for e in fs::read_dir(dir)? {
+        fs::remove_file(e?.path())?
+    }
+    fs::remove_dir(dir)
+}
+fn sweep(base: &Path) -> Result<()> {
+    let mut failed = false;
+    for entry in fs::read_dir(base)? {
+        let e = entry?;
+        let name = e.file_name();
+        let n = name.to_string_lossy();
+        let result: Result<()> = (|| {
+            if let Some(id) = n
+                .strip_prefix("gc-")
+                .or_else(|| n.strip_prefix("new-"))
+                .filter(|s| managed_id(s))
+            {
+                let cell = Pilot {
+                    base: base.into(),
+                    id: id.into(),
+                    record: None,
+                };
+                if !cell.absent()? {
+                    return Err(err("unexpected unit during recovery"));
+                }
+                cleanup(&e.path())?;
+            } else if n.starts_with("c-") {
+                let cell = load(base, &n)?;
+                if cell.deleting() || cell.record().expires_at <= now()? {
+                    cell.begin_delete()?;
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            failed = true
+        }
+    }
+    if failed {
+        return Err(err("one or more allocations need reconciliation"));
+    }
+    Ok(())
+}
+fn number(cmd: &mut Command) -> Result<u64> {
+    let out = cmd.output()?;
+    if !out.status.success() {
+        return Err(err("capacity unavailable"));
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .last()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| err("capacity unavailable"))
+}
+fn capacity(base: &Path, skip: Option<&str>) -> Result<(Resources, bool)> {
+    let mut free = POOL;
+    let mut present = true;
+    for cell in inventory(base)? {
+        let mut cost = cell.record().spec.cost();
+        if cell.deleting() {
+            present = false
+        }
+        if cell.absent()? && !cell.deleting() {
+            cost.vcpu = 0;
+            cost.memory_mib = 0
+        }
+        if Some(cell.id.as_str()) == skip {
+            cost.scratch_gib = 0
+        }
+        free = free.checked_sub(cost).ok_or_else(|| err("over budget"))?;
+    }
+    for snap in snapshots(base)? {
+        free.scratch_gib = free
+            .scratch_gib
+            .checked_sub(snap.spec.resources.scratch_gib)
+            .ok_or_else(|| err("snapshot budget exceeded"))?;
+    }
+    let mem = fs::read_to_string("/proc/meminfo")?
+        .lines()
+        .find_map(|l| {
+            l.strip_prefix("MemAvailable:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u32>()
+                .ok()
+        })
+        .ok_or_else(|| err("MemAvailable missing"))?
+        / 1024;
+    let disk = number(
+        Command::new("/usr/bin/df")
+            .args(["--output=avail", "-B1"])
+            .arg(base),
+    )? / GIB;
+    let accepting = present
+        && !base.join("drain").try_exists()?
+        && Path::new("/dev/kvm").exists()
+        && disk >= 64
+        && mem >= 4096;
+    free.memory_mib = free.memory_mib.min(mem.saturating_sub(4096));
+    Ok((free, accepting))
+}
+fn admit(base: &Path, spec: &Launch, existing: Option<&str>) -> Result<()> {
+    spec.validate().map_err(err)?;
+    let (available, accepting) = capacity(base, existing)?;
+    if !accepting {
+        return Err(err("host drained or under pressure"));
+    }
+    if available.checked_sub(spec.cost()).is_none() {
+        return Err(err("insufficient host capacity"));
+    }
+    Ok(())
+}
+fn create(base: &Path, spec: Launch, source: Option<&Path>) -> Result<Pilot> {
+    admit(base, &spec, None)?;
+    if inventory(base)?
+        .iter()
+        .any(|cell| cell.record().spec.name == spec.name)
+    {
+        return Err(err("name in use"));
+    }
+    let id = format!("c-{}", nonce()?);
+    let expires_at = now()? + u64::from(spec.lease_seconds);
+    let rec = Record {
+        id: id.clone(),
+        spec,
+        expires_at,
+        generation: 0,
+    };
+    let cell = Pilot {
+        base: base.into(),
+        id,
+        record: Some(rec),
+    };
+    let dir = base.join(format!("new-{}", cell.id));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let result = (|| {
+        fs::write(dir.join("id"), &cell.id)?;
+        fs::write(dir.join("config.json"), cell.config().to_string())?;
+        let disk = dir.join("scratch.ext4");
+        if let Some(source) = source {
+            copy_disk(source, &disk)?
+        } else {
+            File::create_new(&disk)?
+                .set_len(u64::from(cell.record().spec.resources.scratch_gib) * GIB)?;
+            checked(
+                Command::new("/usr/sbin/mkfs.ext4")
+                    .args(["-q", "-F", "-m", "0"])
+                    .arg(&disk),
+            )?;
+        }
+        File::open(&disk)?.sync_all()?;
+        checked(Command::new("/usr/bin/mkfifo").arg(dir.join("serial.in")))?;
+        persist(&dir, cell.record())?;
+        fs::rename(&dir, cell.dir())?;
+        File::open(base)?.sync_all()
+    })();
+    if result.is_err() && dir.try_exists()? {
+        cleanup(&dir)?
+    }
+    result?;
+    Ok(cell)
+}
+
+#[derive(Serialize, Deserialize)]
+struct Snapshot {
+    name: String,
+    spec: Launch,
+    source: String,
+}
+fn snapshots(base: &Path) -> Result<Vec<Snapshot>> {
+    let mut items = Vec::new();
+    for entry in fs::read_dir(base.join("snapshots"))? {
+        let e = entry?;
+        let dir = e.path();
+        if dir.canonicalize()? != dir {
+            return Err(err("invalid snapshot path"));
+        }
+        let s: Snapshot = serde_json::from_slice(&fs::read(dir.join("record.json"))?)?;
+        if !label(&s.name) || dir.file_name() != Some(s.name.as_ref()) {
+            return Err(err("invalid snapshot"));
+        }
+        s.spec.validate().map_err(err)?;
+        items.push(s)
+    }
+    Ok(items)
+}
+fn copy_disk(src: &Path, dst: &Path) -> Result<()> {
+    if !src.symlink_metadata()?.is_file() || dst.try_exists()? {
+        return Err(err("invalid disk"));
+    }
+    checked(
+        Command::new("/usr/bin/cp")
+            .args(["--reflink=auto", "--sparse=always", "--"])
+            .arg(src)
+            .arg(dst),
+    )?;
+    File::open(dst)?.sync_all()
+}
+fn snapshot(cell: &Pilot, name: &str) -> Result<Value> {
+    if !label(name) || !cell.absent()? || cell.deleting() {
+        return Err(err("use a valid snapshot name and stopped Cell"));
+    }
+    let spec = &cell.record().spec;
+    let (available, accepting) = capacity(&cell.base, None)?;
+    if !accepting || available.scratch_gib < spec.resources.scratch_gib {
+        return Err(err("snapshot not admitted"));
+    }
+    let target = cell.base.join("snapshots").join(name);
+    if target.try_exists()? {
+        return Err(err("snapshot exists"));
+    }
+    let tmp = cell.base.join(format!("new-c-{}", nonce()?));
+    fs::DirBuilder::new().mode(0o700).create(&tmp)?;
+    let result = (|| {
+        copy_disk(&cell.dir().join("scratch.ext4"), &tmp.join("scratch.ext4"))?;
+        let data = json!({"name":name,"spec":spec,"source":cell.id});
+        fs::write(tmp.join("record.json"), serde_json::to_vec(&data)?)?;
+        File::open(tmp.join("record.json"))?.sync_all()?;
+        if now()? >= cell.record().expires_at {
+            return Err(err("expired during snapshot"));
+        }
+        fs::rename(&tmp, target)?;
+        Ok(data)
+    })();
+    if result.is_err() && tmp.try_exists()? {
+        cleanup(&tmp)?
+    }
+    result
+}
+
+impl Pilot {
+    // A per-unit network namespace is created by systemd. Never modify the
+    // host namespace. A TAP and its routes disappear with this unit.
+    fn netns(&self) -> Result<String> {
+        use std::os::unix::fs::MetadataExt;
+        let pid = self
+            .property("MainPID")?
+            .parse::<u32>()
+            .map_err(|_| err("invalid PID"))?;
+        if pid < 2 {
+            return Err(err("no live unit"));
+        }
+        let cg = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+        if !cg.trim_end().ends_with(&format!("/{}", self.unit())) {
+            return Err(err("wrong cgroup"));
+        }
+        let ns = format!("/proc/{pid}/ns/net");
+        if fs::metadata(&ns)?.ino() == fs::metadata("/proc/self/ns/net")?.ino() {
+            return Err(err("expected private namespace"));
+        }
+        Ok(format!("--net={ns}"))
+    }
+    pub(super) fn prepare_network(&self, uid: u32) -> Result<()> {
+        let ns = self.netns()?;
+        for args in [
+            &[
+                "tuntap",
+                "add",
+                "dev",
+                "celltap",
+                "mode",
+                "tap",
+                "user",
+                &uid.to_string(),
+            ][..],
+            &["address", "add", "192.0.2.1/30", "dev", "celltap"],
+            &["link", "set", "dev", "celltap", "up"],
+        ] {
+            checked(
+                Command::new("/usr/bin/sudo")
+                    .args(["-n", "/usr/bin/nsenter", &ns, "--", "/usr/sbin/ip"])
+                    .args(args),
+            )?;
+        }
+        File::create_new(self.dir().join("network.ready"))?;
+        Ok(())
+    }
+    fn fetch(&self, port: &str) -> Result<Value> {
+        if self.record().spec.network != "private" {
+            return Err(err("private network required"));
+        }
+        let port = port
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p != 0)
+            .ok_or_else(|| err("invalid port"))?;
+        let uid = self.dir().metadata()?.uid();
+        let gid = self.dir().metadata()?.gid();
+        if uid == 0 {
+            return Err(err("unexpected root owner"));
+        }
+        let out = Command::new("/usr/bin/sudo")
+            .args([
+                "-n",
+                "/usr/bin/nsenter",
+                &self.netns()?,
+                "--",
+                "/usr/bin/setpriv",
+                &format!("--reuid={uid}"),
+                &format!("--regid={gid}"),
+                "--clear-groups",
+                "--no-new-privs",
+                "/usr/bin/curl",
+                "-q",
+                "--noproxy",
+                "*",
+                "--max-time",
+                "4",
+                "--max-filesize",
+                "65536",
+                "-fsS",
+                &format!("http://192.0.2.2:{port}/"),
+            ])
+            .output()?;
+        if !out.status.success() {
+            return Err(err("guest HTTP request failed"));
+        }
+        Ok(json!({"id":self.id,"body":String::from_utf8_lossy(&out.stdout)}))
+    }
+}
+
+pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
+    if base.canonicalize()? != base
+        || !base
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(b))
+    {
+        return Err(err("bad store path"));
+    }
+    let guard = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(base.join("lock"))?;
+    guard.try_lock().map_err(|_| err("host busy"))?;
+    let health = sweep(base);
+    if !matches!(
+        args,
+        ["list"] | ["delete", _] | ["inspect"] | ["drain"] | ["stop", _]
+    ) {
+        health?;
+    }
+    match args {
+        ["reconcile"] => Ok(json!({"ok":true})),
+        ["drain"] => {
+            File::create(base.join("drain"))?;
+            Ok(json!({"draining":true}))
+        }
+        ["resume"] => {
+            if base.join("drain").try_exists()? {
+                fs::remove_file(base.join("drain"))?
+            }
+            Ok(json!({"draining":false}))
+        }
+        ["inspect"] => {
+            let (available, accepting) = capacity(base, None)?;
+            Ok(
+                json!({"hostname":fs::read_to_string("/proc/sys/kernel/hostname")?.trim(),"pool":POOL,"available":available,"accepting":accepting,"runtime":"firecracker","supports":["microvm"],"draining":base.join("drain").try_exists()?,"cells":inventory(base)?.len()}),
+            )
+        }
+        ["list"] => Ok(json!(
+            inventory(base)?
+                .iter()
+                .map(Pilot::observed)
+                .collect::<Result<Vec<_>>>()?
+        )),
+        ["image", "list"] => Ok(json!(["busybox", "ubuntu:24.04"])),
+        ["snapshot", "list"] => Ok(json!(snapshots(base)?)),
+        ["snapshot", "delete", name] if label(name) => {
+            let dir = base.join("snapshots").join(name);
+            check_files(&dir)?;
+            let gc = base.join(format!("gc-c-{}", nonce()?));
+            fs::rename(dir, &gc)?;
+            cleanup(&gc)?;
+            Ok(json!({"snapshot":name,"state":"deleted"}))
+        }
+        ["clone", snap, name] if label(snap) => {
+            let mut s = snapshots(base)?
+                .into_iter()
+                .find(|s| s.name == *snap)
+                .ok_or_else(|| err("no snapshot"))?;
+            s.spec.name = name.to_string();
+            create(
+                base,
+                s.spec,
+                Some(&base.join("snapshots").join(snap).join("scratch.ext4")),
+            )?
+            .observed()
+        }
+        [cmd @ ("create" | "run"), name, flags @ ..] => {
+            let spec = Launch::parse(name, flags).map_err(err)?;
+            let mut cell = create(base, spec, None)?;
+            if *cmd == "run" {
+                cell.boot().map_err(|e| {
+                    io::Error::other(format!("{} boot failed; inspect list: {e}", cell.id))
+                })
+            } else {
+                cell.observed()
+            }
+        }
+        [cmd, id, rest @ ..] if managed_id(id) => {
+            let mut cell = load(base, id)?;
+            if *cmd == "delete" && rest.is_empty() {
+                return cell.begin_delete();
+            }
+            if cell.deleting() || cell.record().expires_at <= now()? {
+                return Err(err("expired or deleting"));
+            }
+            let result = match (*cmd, rest) {
+                ("status", []) => cell.observed(),
+                ("stats", []) => cell.stats(),
+                ("start", []) => {
+                    admit(base, &cell.record().spec, Some(id))?;
+                    cell.boot()
+                }
+                ("stop", []) => {
+                    cell.stop()?;
+                    cell.observed()
+                }
+                ("exec", [code]) => cell.exec(code),
+                ("fetch", [port]) => cell.fetch(port),
+                ("snapshot", [name]) => snapshot(&cell, name),
+                _ => Err(err("invalid operation")),
+            };
+            if now()? >= cell.record().expires_at {
+                cell.begin_delete()?;
+                return Err(err("lease expired"));
+            }
+            result
+        }
+        _ => Err(err("invalid managed operation")),
+    }
+}

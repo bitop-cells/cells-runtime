@@ -2,4 +2,4 @@
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod pilot;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-pub use pilot::run;
+pub use pilot::{managed, run};

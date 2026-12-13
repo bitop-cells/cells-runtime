@@ -1,0 +1,61 @@
+#!/bin/busybox sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+exec </dev/ttyS0 >/dev/ttyS0 2>&1
+stty -echo -onlcr
+hostname cell
+for i in $(seq 1 50); do
+    test -b /dev/vda && break
+    sleep 0.1
+done
+mount -t ext4 -o noatime /dev/vda /work || { echo CELLS_BOOT_FAILED; reboot -f; exit 1; }
+fail() { echo CELLS_BOOT_FAILED; reboot -f; exit 1; }
+ip link set lo up
+if test -d /sys/class/net/eth0; then
+    ip address add 192.0.2.2/30 dev eth0 && ip link set eth0 up || fail
+fi
+if test -b /dev/vdb; then
+    mkdir -p /work/data
+    if ! test -d /work/root; then
+        rm -rf /work/unpack
+        mkdir /work/unpack || fail
+        tar -xzf /dev/vdb -C /work/unpack || fail
+        mv /work/unpack /work/root || fail
+    fi
+    mkdir -p /work/root/work || fail
+    for d in dev proc sys; do mount -o bind "/$d" "/work/root/$d" || fail; done
+    mount -o bind /work/data /work/root/work || fail
+fi
+echo CELLS_READY
+while read -r nonce payload; do
+    if [ "$nonce" = halt ]; then
+        sync
+        if test -b /dev/vdb; then
+            for d in work sys proc dev; do umount "/work/root/$d" 2>/dev/null; done
+        fi
+        for i in $(seq 1 20); do
+            umount /work 2>/dev/null && break
+            sleep 0.1
+        done
+        if grep -q ' /work ' /proc/mounts; then
+            echo CELLS_DISK_BUSY
+            continue
+        fi
+        echo CELLS_HALTED
+        reboot -f
+        break
+    fi
+    echo "BEGIN:$nonce"
+    code=$(printf '%s' "$payload" | base64 -d)
+    if test -b /dev/vdb; then
+        PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root timeout -k 1 10 chroot /work/root /bin/bash -c 'cd /work && exec /bin/bash -c "$1"' bash "$code" </dev/null
+    else
+        timeout -k 1 10 /bin/sh -c 'cd /work && exec /bin/sh -c "$1"' sh "$code" </dev/null
+    fi
+    rc=$?
+    printf '\nEND:%s:%s\n' "$nonce" "$rc"
+done
+sleep 60

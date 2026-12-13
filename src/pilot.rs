@@ -33,9 +33,11 @@ fn valid(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+pub mod managed;
 struct Pilot {
     base: PathBuf,
     id: String,
+    record: Option<managed::Record>,
 }
 
 impl Pilot {
@@ -43,11 +45,15 @@ impl Pilot {
         format!("bitop-cell-{}.service", self.id)
     }
     fn dir(&self) -> PathBuf {
-        self.base.join("slot")
+        self.base.join(if self.record.is_some() {
+            &self.id
+        } else {
+            "slot"
+        })
     }
     fn config(&self) -> Value {
         let assets = self.base.join("assets");
-        json!({
+        let mut config = json!({
             "boot-source":{
                 "kernel_image_path":assets.join("vmlinux"),
                 "initrd_path":assets.join("initrd.gz"),
@@ -55,12 +61,17 @@ impl Pilot {
             },
             "drives":[{"drive_id":"work","path_on_host":self.dir().join("scratch.ext4"),"is_root_device":false,"is_read_only":false}],
             "machine-config":{"vcpu_count":1,"mem_size_mib":512}
-        })
+        });
+        if let Some(record) = &self.record {
+            record.configure(&assets, &mut config);
+        }
+        config
     }
     fn create(base: &Path) -> Result<Self> {
         let cell = Self {
             base: base.to_owned(),
             id: nonce()?,
+            record: None,
         };
         if cell.dir().try_exists()? {
             return Err(err("slot occupied; use cells-ctl list"));
@@ -101,6 +112,7 @@ impl Pilot {
         Ok(Self {
             base: base.to_owned(),
             id,
+            record: None,
         })
     }
     fn property(&self, key: &str) -> Result<String> {
@@ -131,9 +143,11 @@ impl Pilot {
         } else {
             "transitioning"
         };
-        Ok(
-            json!({"id":self.id,"state":state,"runtime":"firecracker","vcpu":1,"memory_mib":512,"disk_mib":256,"disk_allocated_bytes":disk.blocks()*512,"network":false,"max_run_seconds":900}),
-        )
+        let mut report = json!({"id":self.id,"state":state,"runtime":"firecracker","vcpu":1,"memory_mib":512,"disk_mib":256,"disk_allocated_bytes":disk.blocks()*512,"network":false,"max_run_seconds":900});
+        if let Some(record) = &self.record {
+            record.describe(&mut report);
+        }
+        Ok(report)
     }
     fn stats(&self) -> Result<Value> {
         let mut report = self.status()?;
@@ -201,6 +215,10 @@ impl Pilot {
             "--unit",
             &self.unit(),
         ]);
+        let (cpu, ram, disk, seconds, private) = match &self.record {
+            Some(r) => r.limits()?,
+            None => (1, 768, 268435456u64, 900, false),
+        };
         for property in [
             &format!("User={uid}"),
             "SupplementaryGroups=kvm",
@@ -216,21 +234,39 @@ impl Pilot {
             &format!("BindPaths={}", dir.display()),
             &format!("ReadWritePaths={}", dir.display()),
             &format!("WorkingDirectory={}", dir.display()),
-            "RuntimeMaxSec=900",
-            "MemoryMax=768M",
-            "CPUQuota=100%",
+            &format!("RuntimeMaxSec={seconds}"),
+            &format!("MemoryMax={ram}M"),
+            &format!("CPUQuota={}%", cpu * 100),
             "TasksMax=32",
             "UMask=0077",
-            "LimitFSIZE=268435456",
+            &format!("LimitFSIZE={disk}"),
             "TimeoutStopSec=5",
         ] {
             launch.args(["-p", property]);
         }
-        checked(launch.args(["/bin/sh","-ec",
-            "exec 3<>serial.in; exec ../assets/firecracker --no-api --level Error --config-file config.json <&3 >>serial.out 2>&1"]))?;
+        const RUN: &str = "exec 3<>serial.in; exec ../assets/firecracker --no-api --level Error --config-file config.json <&3 >>serial.out 2>&1";
+        if private {
+            launch.args(["-p", "DeviceAllow=/dev/net/tun rw"]);
+            let command = format!(
+                "i=0; until test -e /sys/class/net/celltap/flags && test -e network.ready; do i=$((i+1)); test $i -lt 100; sleep 0.1; done; {RUN}"
+            );
+            if dir.join("network.ready").try_exists()? {
+                fs::remove_file(dir.join("network.ready"))?;
+            }
+            checked(launch.args(["--expand-environment=no", "/bin/sh", "-ec", &command]))?;
+            if let Err(error) = self.prepare_network(uid) {
+                self.force_stop()?;
+                return Err(error);
+            }
+        } else {
+            checked(launch.args(["/bin/sh", "-ec", RUN]))?;
+        }
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
-            let boot = fs::read_to_string(&log)?;
+            let mut boot = String::new();
+            File::open(&log)?
+                .take(1024 * 1024)
+                .read_to_string(&mut boot)?;
             if boot.lines().any(|s| s == "CELLS_READY") {
                 return Ok(());
             }
@@ -331,6 +367,9 @@ impl Pilot {
     fn delete(&self) -> Result<Value> {
         if self.stop().is_err() {
             self.force_stop()?;
+        }
+        if self.record.is_some() {
+            return self.finish_delete();
         }
         if !self.absent()? || Self::load(&self.base)?.id != self.id {
             return Err(err("slot identity or unit changed"));

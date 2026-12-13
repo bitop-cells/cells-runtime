@@ -1,5 +1,12 @@
 # cells-runtime
 
+The [managed fleet](https://github.com/bitop-cells/cells-docs/blob/main/FLEET.md)
+uses `src/pilot/managed.rs` alongside the original single-slot pilot.
+Clone cells-core as a sibling for both. See [agent installation](https://github.com/bitop-cells/cells-agent)
+for managed guest preparation, Ubuntu Base and lease supervision.
+
+## Original standalone mode
+
 A standalone Linux x86-64 pilot for Bitop Cells. The Rust library launches a
 single **real Firecracker microVM** through a transient systemd service. Use
 [cells-ctl](https://github.com/bitop-cells/cells-cli) as the client. This
