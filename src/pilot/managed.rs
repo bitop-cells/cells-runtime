@@ -445,6 +445,8 @@ fn create(base: &Path, spec: Launch, source: Option<&Path>) -> Result<Pilot> {
                     .arg(&disk),
             )?;
         }
+        #[cfg(target_arch = "aarch64")]
+        reserve_disk(&disk)?;
         File::open(&disk)?.sync_all()?;
         checked(Command::new("/usr/bin/mkfifo").arg(dir.join("serial.in")))?;
         persist(&dir, cell.record())?;
@@ -481,6 +483,19 @@ fn snapshots(base: &Path) -> Result<Vec<Snapshot>> {
     }
     Ok(items)
 }
+// Back every byte before handing the disk to a guest. A later write to
+// a previously sparse block must never consume a neighbour's reservation.
+#[cfg(target_arch = "aarch64")]
+fn reserve_disk(path: &Path) -> Result<()> {
+    let bytes = path.symlink_metadata()?.len();
+    checked(
+        Command::new("/usr/bin/fallocate")
+            .arg("--length")
+            .arg(bytes.to_string())
+            .arg(path),
+    )
+}
+
 fn copy_disk(src: &Path, dst: &Path) -> Result<()> {
     if !src.symlink_metadata()?.is_file() || dst.try_exists()? {
         return Err(err("invalid disk"));
@@ -511,6 +526,8 @@ fn snapshot(cell: &Pilot, name: &str) -> Result<Value> {
     let result = (|| {
         copy_disk(&cell.dir().join("scratch.ext4"), &tmp.join("scratch.ext4"))?;
         let data = json!({"name":name,"spec":spec,"source":cell.id});
+        #[cfg(target_arch = "aarch64")]
+        reserve_disk(&tmp.join("scratch.ext4"))?;
         fs::write(tmp.join("record.json"), serde_json::to_vec(&data)?)?;
         File::open(tmp.join("record.json"))?.sync_all()?;
         if now()? >= cell.record().expires_at {
