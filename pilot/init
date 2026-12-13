@@ -1,0 +1,37 @@
+#!/bin/busybox sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+exec </dev/ttyS0 >/dev/ttyS0 2>&1
+stty -echo -onlcr
+hostname cell
+for i in $(seq 1 50); do
+    test -b /dev/vda && break
+    sleep 0.1
+done
+mount -t ext4 -o noatime /dev/vda /work || { echo CELLS_BOOT_FAILED; reboot -f; exit 1; }
+echo CELLS_READY
+while read -r nonce payload; do
+    if [ "$nonce" = halt ]; then
+        sync
+        for i in $(seq 1 20); do
+            umount /work 2>/dev/null && break
+            sleep 0.1
+        done
+        if grep -q ' /work ' /proc/mounts; then
+            echo CELLS_DISK_BUSY
+            continue
+        fi
+        echo CELLS_HALTED
+        reboot -f
+        break
+    fi
+    echo "BEGIN:$nonce"
+    code=$(printf '%s' "$payload" | base64 -d)
+    timeout -k 1 10 /bin/sh -c 'cd /work && exec /bin/sh -c "$1"' sh "$code" </dev/null
+    rc=$?
+    printf '\nEND:%s:%s\n' "$nonce" "$rc"
+done
+sleep 60
