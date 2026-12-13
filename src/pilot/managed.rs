@@ -525,6 +525,7 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
         .open(base.join("lock"))?;
     guard.try_lock().map_err(|_| err("host busy"))?;
     let health = sweep(base);
+    let healthy = health.is_ok();
     if !matches!(
         args,
         ["list"] | ["delete", _] | ["inspect"] | ["drain"] | ["stop", _]
@@ -544,11 +545,13 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
             Ok(json!({"draining":false}))
         }
         ["inspect"] => {
-            let (available, accepting) = capacity(base, None)?;
+            let (available, mut accepting) = capacity(base, None)?;
+            accepting &= healthy;
             Ok(
                 json!({"hostname":fs::read_to_string("/proc/sys/kernel/hostname")?.trim(),"pool":POOL,"available":available,"accepting":accepting,"runtime":"firecracker","supports":["microvm"],"draining":base.join("drain").try_exists()?,"cells":inventory(base)?.len()}),
             )
         }
+        ["list"] if !healthy => Err(err("cleanup pending; cannot certify full inventory")),
         ["list"] => Ok(json!(
             inventory(base)?
                 .iter()
@@ -589,8 +592,16 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
                 cell.observed()
             }
         }
-        [cmd, id, rest @ ..] if managed_id(id) => {
+        [cmd, reference, rest @ ..] if reference.starts_with("c-") => {
+            let (id, generation) = reference
+                .split_once('@')
+                .map_or((*reference, None), |(id, g)| (id, Some(g)));
             let mut cell = load(base, id)?;
+            if let Some(token) = generation
+                && token.parse::<u64>().ok() != Some(cell.record().generation)
+            {
+                return Err(err("stale Cell generation"));
+            }
             if *cmd == "delete" && rest.is_empty() {
                 return cell.begin_delete();
             }
