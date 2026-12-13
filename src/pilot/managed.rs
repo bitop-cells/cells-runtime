@@ -36,6 +36,10 @@ pub(super) struct Record {
 }
 
 impl Record {
+    #[cfg(target_arch = "aarch64")]
+    pub(super) fn offline(&self) -> bool {
+        self.spec.network == "none"
+    }
     pub(super) fn limits(&self) -> Result<(u32, u32, u64, u64, bool)> {
         let r = self.spec.cost();
         let left = self.expires_at.saturating_sub(now()?);
@@ -342,16 +346,36 @@ fn capacity(base: &Path, skip: Option<&str>) -> Result<(Resources, bool)> {
             .args(["--output=avail", "-B1"])
             .arg(base),
     )? / GIB;
+    // The ARM store is a dedicated, preallocated 48 GiB filesystem.
+    // Keep 1 GiB for metadata and serial logs. The shared x86 volume
+    // retains its existing 64 GiB headroom check.
+    #[cfg(target_arch = "aarch64")]
+    let disk_ready = {
+        free.scratch_gib = free.scratch_gib.min(disk.saturating_sub(1).min(48) as u32);
+        base.metadata()?.dev()
+            != base
+                .parent()
+                .ok_or_else(|| err("no parent"))?
+                .metadata()?
+                .dev()
+            && disk >= 2
+    };
+    #[cfg(target_arch = "x86_64")]
+    let disk_ready = disk >= 64;
     let accepting = present
         && !base.join("drain").try_exists()?
         && Path::new("/dev/kvm").exists()
-        && disk >= 64
+        && disk_ready
         && mem >= 4096;
     free.memory_mib = free.memory_mib.min(mem.saturating_sub(4096));
     Ok((free, accepting))
 }
 fn admit(base: &Path, spec: &Launch, existing: Option<&str>) -> Result<()> {
     spec.validate().map_err(err)?;
+    #[cfg(target_arch = "aarch64")]
+    if spec.network != "none" {
+        return Err(err("this host requires network none"));
+    }
     let (available, accepting) = capacity(base, existing)?;
     if !accepting {
         return Err(err("host drained or under pressure"));
@@ -501,6 +525,7 @@ impl Pilot {
         }
         Ok(format!("--net={ns}"))
     }
+    #[cfg(target_arch = "x86_64")]
     pub(super) fn prepare_network(&self, uid: u32) -> Result<()> {
         let ns = self.netns()?;
         for args in [
@@ -580,6 +605,14 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
     {
         return Err(err("bad store path"));
     }
+    // Refuse an older or unconfigured controller that omitted ARM placement.
+    #[cfg(target_arch = "aarch64")]
+    let args = match args {
+        ["create" | "run" | "clone", ..] => args
+            .strip_suffix(&["--arch", "arm64"])
+            .ok_or_else(|| err("explicit ARM64 placement required"))?,
+        _ => args,
+    };
     let guard = OpenOptions::new()
         .create(true)
         .append(true)

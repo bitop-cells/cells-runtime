@@ -73,3 +73,27 @@ separately for security updates. Guest images are not committed.
 See the [compute contract](https://github.com/bitop-cells/cells-docs/blob/main/COMPUTE.md)
 for future provider boundaries. The standalone pilot is deliberately separate
 from simulated reservations. No container backend or silent fallback.
+
+## ARM64 managed guests
+
+ARM64 workers support managed BusyBox and Ubuntu 24.04 on 4 KiB page
+Linux KVM. The x86 pilot installer does not apply. The ARM worker requires
+explicit ARM64 placement on create, run and clone. Only network mode
+`none` is accepted. The host GPU stays outside the microVM.
+
+Build `cells-guest` with `RUSTFLAGS="-C target-feature=+crt-static" cargo build --frozen --release --target aarch64-unknown-linux-gnu --bin cells-guest`.
+On an Ubuntu host with the matching running kernel and modules, use
+`sudo python3 -IB managed/arm-kernel.py > vmlinux`. This extracts the
+kernel Image from the installed EFI .linux section. Other formats fail
+closed. In an empty staging directory put the kernel, static guest,
+the official Firecracker 1.18.0 aarch64 archive as `fc.tgz`, and
+`ubuntu-base-24.04.5-base-arm64.tar.gz` with its signed SHA256SUMS
+and SHA256SUMS.gpg from Ubuntu. Run `managed/prepare-arm64.sh` by
+absolute path as the unprivileged worker. Verify all four output
+digests against the signed release before installing as root.
+Keep the kernel, modules, helper and initrd paired on upgrades.
+
+The host agent uses a dedicated 48 GiB filesystem and reserves capacity
+for metadata and logs. The available scratch space can be smaller than
+the nominal pool. Only the fixed launcher can start a VMM. See the
+[ARM worker deployment](https://github.com/bitop-cells/cells-agent/tree/main/deploy/arm64).

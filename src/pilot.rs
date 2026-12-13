@@ -33,7 +33,14 @@ fn valid(id: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+#[cfg(target_arch = "aarch64")]
+mod arm;
 pub mod managed;
+#[cfg(target_arch = "x86_64")]
+const BOOT: &str = "console=ttyS0,115200 reboot=k panic=1 pci=off random.trust_cpu=on i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd loglevel=3";
+#[cfg(target_arch = "aarch64")]
+const BOOT: &str = "console=ttyS0,115200 panic=1 pci=off random.trust_cpu=on loglevel=3";
+
 struct Pilot {
     base: PathBuf,
     id: String,
@@ -51,13 +58,19 @@ impl Pilot {
             "slot"
         })
     }
+    fn assets(&self) -> PathBuf {
+        #[cfg(target_arch = "aarch64")]
+        return PathBuf::from("/opt/bitop-cells/arm64");
+        #[cfg(target_arch = "x86_64")]
+        self.base.join("assets")
+    }
     fn config(&self) -> Value {
-        let assets = self.base.join("assets");
+        let assets = self.assets();
         let mut config = json!({
             "boot-source":{
                 "kernel_image_path":assets.join("vmlinux"),
                 "initrd_path":assets.join("initrd.gz"),
-                "boot_args":"console=ttyS0,115200 reboot=k panic=1 pci=off random.trust_cpu=on i8042.noaux i8042.nomux i8042.nopnp i8042.dumbkbd loglevel=3"
+                "boot_args":BOOT
             },
             "drives":[{"drive_id":"work","path_on_host":self.dir().join("scratch.ext4"),"is_root_device":false,"is_read_only":false}],
             "machine-config":{"vcpu_count":1,"mem_size_mib":512}
@@ -167,7 +180,7 @@ impl Pilot {
             return Err(err("unit already exists"));
         }
         let dir = self.dir();
-        let assets = self.base.join("assets");
+        let assets = self.assets();
         let uid = Command::new("/usr/bin/id").arg("-u").output()?;
         let uid = String::from_utf8_lossy(&uid.stdout)
             .trim()
@@ -203,6 +216,28 @@ impl Pilot {
             fs::remove_file(&log)?;
         }
         File::create_new(&log)?;
+        #[cfg(target_arch = "aarch64")]
+        self.arm_start()?;
+        #[cfg(target_arch = "x86_64")]
+        self.x86_start(uid, &dir, &assets)?;
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let mut boot = String::new();
+            File::open(&log)?
+                .take(1024 * 1024)
+                .read_to_string(&mut boot)?;
+            if boot.lines().any(|s| s == "CELLS_READY") {
+                return Ok(());
+            }
+            if self.absent()? || Instant::now() >= deadline {
+                self.force_stop()?;
+                return Err(err("guest did not become ready; inspect slot/serial.out"));
+            }
+            sleep(Duration::from_millis(80));
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn x86_start(&self, uid: u32, dir: &Path, assets: &Path) -> Result<()> {
         // Only the transient, unprivileged Firecracker process receives KVM access.
         // No user-supplied guest command is ever interpolated into the host shell.
         let mut launch = Command::new("/usr/bin/sudo");
@@ -261,21 +296,7 @@ impl Pilot {
         } else {
             checked(launch.args(["/bin/sh", "-ec", RUN]))?;
         }
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            let mut boot = String::new();
-            File::open(&log)?
-                .take(1024 * 1024)
-                .read_to_string(&mut boot)?;
-            if boot.lines().any(|s| s == "CELLS_READY") {
-                return Ok(());
-            }
-            if self.absent()? || Instant::now() >= deadline {
-                self.force_stop()?;
-                return Err(err("guest did not become ready; inspect slot/serial.out"));
-            }
-            sleep(Duration::from_millis(80));
-        }
+        Ok(())
     }
     fn send(&self, line: &str) -> Result<File> {
         if self.property("ActiveState")? != "active" {
@@ -352,6 +373,9 @@ impl Pilot {
     }
     fn force_stop(&self) -> Result<()> {
         if !self.absent()? {
+            #[cfg(target_arch = "aarch64")]
+            self.arm_request("stop")?;
+            #[cfg(target_arch = "x86_64")]
             checked(Command::new("/usr/bin/sudo").args([
                 "-n",
                 "/usr/bin/systemctl",
