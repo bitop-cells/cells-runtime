@@ -97,3 +97,11 @@ The host agent uses a dedicated 48 GiB filesystem and reserves capacity
 for metadata and logs. The available scratch space can be smaller than
 the nominal pool. Only the fixed launcher can start a VMM. See the
 [ARM worker deployment](https://github.com/bitop-cells/cells-agent/tree/main/deploy/arm64).
+
+The ARM64 supervisor reads the active bitopcells.slice limits from cgroup
+v2. It accepts the default 2 vCPU and 6 GiB or the dedicated 8 vCPU and
+24 GiB profile on bitop-spark. Both require zero swap and the same 48 GiB
+store. Cost includes 256 MiB per running guest. Optional hardware readings
+in inspect describe online CPUs, Linux usable memory and the primary NVMe
+device on Spark. Only the managed pool and current availability determine
+placement. Missing hardware telemetry does not change admission.

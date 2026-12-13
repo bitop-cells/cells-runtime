@@ -14,7 +14,15 @@ fn now() -> Result<u64> {
         .map_err(|_| err("clock unavailable"))
 }
 const GIB: u64 = 1 << 30;
+#[cfg(target_arch = "aarch64")]
+mod arm_pool;
 mod broker;
+#[cfg(target_arch = "aarch64")]
+use arm_pool::pool;
+#[cfg(target_arch = "x86_64")]
+fn pool() -> Result<Resources> {
+    Ok(POOL)
+}
 const OWNED: [&str; 9] = [
     "vsock",
     "vsock_9000",
@@ -331,10 +339,10 @@ fn restarting_a_sparse_disk_does_not_charge_written_blocks_twice() {
     assert_eq!(scratch_limit(48, GIB / 2, 0), 0);
 }
 
-fn capacity(base: &Path, skip: Option<&str>) -> Result<(Resources, bool)> {
+fn capacity(base: &Path, skip: Option<&str>, pool: Resources) -> Result<(Resources, bool)> {
     #[cfg(target_arch = "aarch64")]
     let mut existing_blocks = 0;
-    let mut free = POOL;
+    let mut free = pool;
     let mut present = true;
     for cell in inventory(base)? {
         let mut cost = cell.record().spec.cost();
@@ -392,12 +400,16 @@ fn capacity(base: &Path, skip: Option<&str>) -> Result<(Resources, bool)> {
     };
     #[cfg(target_arch = "x86_64")]
     let disk_ready = disk >= 64 * GIB;
+    #[cfg(target_arch = "aarch64")]
+    let headroom = arm_pool::headroom(pool, free);
+    #[cfg(target_arch = "x86_64")]
+    let headroom = 4096;
     let accepting = present
         && !base.join("drain").try_exists()?
         && Path::new("/dev/kvm").exists()
         && disk_ready
-        && mem >= 4096;
-    free.memory_mib = free.memory_mib.min(mem.saturating_sub(4096));
+        && mem >= headroom;
+    free.memory_mib = free.memory_mib.min(mem.saturating_sub(headroom));
     Ok((free, accepting))
 }
 fn admit(base: &Path, spec: &Launch, existing: Option<&str>) -> Result<()> {
@@ -406,7 +418,7 @@ fn admit(base: &Path, spec: &Launch, existing: Option<&str>) -> Result<()> {
     if spec.network != "none" {
         return Err(err("this host requires network none"));
     }
-    let (available, accepting) = capacity(base, existing)?;
+    let (available, accepting) = capacity(base, existing, pool()?)?;
     if !accepting {
         return Err(err("host drained or under pressure"));
     }
@@ -524,7 +536,7 @@ fn snapshot(cell: &Pilot, name: &str) -> Result<Value> {
         return Err(err("use a valid snapshot name and stopped Cell"));
     }
     let spec = &cell.record().spec;
-    let (available, accepting) = capacity(&cell.base, None)?;
+    let (available, accepting) = capacity(&cell.base, None, pool()?)?;
     if !accepting || available.scratch_gib < spec.resources.scratch_gib {
         return Err(err("snapshot not admitted"));
     }
@@ -690,11 +702,20 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
             Ok(json!({"draining":false}))
         }
         ["inspect"] => {
-            let (available, mut accepting) = capacity(base, None)?;
-            accepting &= healthy;
-            Ok(
-                json!({"hostname":fs::read_to_string("/proc/sys/kernel/hostname")?.trim(),"pool":POOL,"available":available,"accepting":accepting,"runtime":"firecracker","supports":["microvm"],"draining":base.join("drain").try_exists()?,"cells":inventory(base)?.len()}),
-            )
+            let pool = pool()?;
+            let (available, accepting) = capacity(base, None, pool)?;
+            let hostname = fs::read_to_string("/proc/sys/kernel/hostname")?;
+            let mut view = json!({
+                "hostname":hostname.trim(),"pool":pool,"available":available,
+                "accepting":accepting && healthy,"runtime":"firecracker",
+                "supports":["microvm"],"draining":base.join("drain").try_exists()?
+            });
+            view["cells"] = json!(inventory(base)?.len());
+            #[cfg(target_arch = "aarch64")]
+            if let Some(hardware) = arm_pool::hardware(hostname.trim()) {
+                view["hardware"] = hardware;
+            }
+            Ok(view)
         }
         ["list"] if !healthy => Err(err("cleanup pending; cannot certify full inventory")),
         ["list"] => Ok(json!(
