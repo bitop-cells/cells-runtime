@@ -14,7 +14,10 @@ fn now() -> Result<u64> {
         .map_err(|_| err("clock unavailable"))
 }
 const GIB: u64 = 1 << 30;
-const OWNED: [&str; 7] = [
+mod broker;
+const OWNED: [&str; 9] = [
+    "vsock",
+    "vsock_9000",
     "id",
     "config.json",
     "scratch.ext4",
@@ -49,6 +52,11 @@ impl Record {
     }
     pub(super) fn configure(&self, assets: &Path, config: &mut Value) {
         let r = self.spec.resources;
+        config["vsock"] = json!({"guest_cid":3,"uds_path":"vsock"});
+        if self.spec.network == "packages" {
+            let old = config["boot-source"]["boot_args"].as_str().unwrap();
+            config["boot-source"]["boot_args"] = json!(format!("{old} cells.packages=1"));
+        }
         config["machine-config"] = json!({"vcpu_count":r.vcpu,"mem_size_mib":r.memory_mib});
         if self.spec.image == "ubuntu:24.04" {
             config["drives"].as_array_mut().unwrap().push(json!({"drive_id":"ubuntu","path_on_host":assets.join("ubuntu.gz"),"is_root_device":false,"is_read_only":true}));
@@ -154,6 +162,45 @@ impl Pilot {
         }
         Ok(view)
     }
+    fn guest(&self, op: &str, rest: &[&str]) -> Result<Value> {
+        use std::os::unix::net::UnixStream;
+        let mut peer = UnixStream::connect(self.dir().join("vsock"))?;
+        let timeout = Some(Duration::from_secs(5));
+        peer.set_read_timeout(timeout)?;
+        peer.set_write_timeout(timeout)?;
+        peer.write_all(b"CONNECT 8000\n")?;
+        let mut ack = vec![];
+        for _ in 0..32 {
+            let mut c = [0];
+            peer.read_exact(&mut c)?;
+            if c[0] == b'\n' {
+                break;
+            }
+            ack.push(c[0])
+        }
+        if !ack.starts_with(b"OK ") {
+            return Err(err("guest channel unavailable"));
+        }
+        let mut args = vec![op];
+        args.extend_from_slice(rest);
+        let data = serde_json::to_vec(&args)?;
+        peer.write_all(&(data.len() as u32).to_be_bytes())?;
+        peer.write_all(&data)?;
+        let mut size = [0; 4];
+        peer.read_exact(&mut size)?;
+        let n = u32::from_be_bytes(size) as usize;
+        if n > 98304 {
+            return Err(err("oversized guest response"));
+        }
+        let mut bytes = vec![0; n];
+        peer.read_exact(&mut bytes)?;
+        let mut reply: Value = serde_json::from_slice(&bytes)?;
+        if !reply.is_object() || reply.get("error").is_some() {
+            return Err(err("guest rejected transfer or terminal action"));
+        }
+        reply["id"] = json!(self.id);
+        Ok(reply)
+    }
     fn boot(&mut self) -> Result<Value> {
         let dir = self.dir();
         if self.deleting() || !self.absent()? {
@@ -162,7 +209,20 @@ impl Pilot {
         let r = self.record.as_mut().unwrap();
         r.generation += 1;
         persist(&dir, r)?;
+        for name in ["vsock", "vsock_9000"] {
+            let sock = dir.join(name);
+            if let Ok(meta) = sock.symlink_metadata() {
+                if !meta.file_type().is_socket() {
+                    return Err(err("unexpected socket file"));
+                }
+                fs::remove_file(sock)?;
+            }
+        }
         self.start()?;
+        if let Err(e) = broker::ensure(self) {
+            self.force_stop()?;
+            return Err(e);
+        }
         self.observed()
     }
 }
@@ -217,6 +277,8 @@ fn sweep(base: &Path) -> Result<()> {
                 let cell = load(base, &n)?;
                 if cell.deleting() || cell.record().expires_at <= now()? {
                     cell.begin_delete()?;
+                } else {
+                    broker::ensure(&cell)?;
                 }
             }
             Ok(())
@@ -568,12 +630,31 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
             cleanup(&gc)?;
             Ok(json!({"snapshot":name,"state":"deleted"}))
         }
-        ["clone", snap, name] if label(snap) => {
+        ["clone", snap, name, flags @ ..] if label(snap) => {
             let mut s = snapshots(base)?
                 .into_iter()
                 .find(|s| s.name == *snap)
                 .ok_or_else(|| err("no snapshot"))?;
             s.spec.name = name.to_string();
+            if !flags.is_empty() || snap.starts_with("img-") {
+                let options = Launch::parse(name, flags).map_err(err)?;
+                let mut explicit = std::collections::BTreeSet::new();
+                for pair in flags.as_chunks::<2>().0 {
+                    if !matches!(pair[0], "--cpu" | "--memory" | "--network" | "--ttl") {
+                        return Err(err("image disk and base OS are immutable"));
+                    }
+                    explicit.insert(pair[0]);
+                }
+                if explicit.contains("--cpu") {
+                    s.spec.resources.vcpu = options.resources.vcpu;
+                }
+                if explicit.contains("--memory") {
+                    s.spec.resources.memory_mib = options.resources.memory_mib;
+                }
+                s.spec.network = options.network;
+                s.spec.lease_seconds = options.lease_seconds;
+                s.spec.validate().map_err(err)?;
+            }
             create(
                 base,
                 s.spec,
@@ -620,6 +701,9 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
                     cell.observed()
                 }
                 ("exec", [code]) => cell.exec(code),
+                (op @ ("put" | "get" | "tty"), rest) if generation.is_some() => {
+                    cell.guest(op, rest)
+                }
                 ("fetch", [port]) => cell.fetch(port),
                 ("snapshot", [name]) => snapshot(&cell, name),
                 _ => Err(err("invalid operation")),

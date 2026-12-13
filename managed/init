@@ -13,6 +13,11 @@ for i in $(seq 1 50); do
 done
 mount -t ext4 -o noatime /dev/vda /work || { echo CELLS_BOOT_FAILED; reboot -f; exit 1; }
 fail() { echo CELLS_BOOT_FAILED; reboot -f; exit 1; }
+for mod in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
+    insmod "/bin/$mod.ko" || fail
+done
+mkdir -p /dev/pts /etc
+mount -t devpts devpts /dev/pts || fail
 ip link set lo up
 if test -d /sys/class/net/eth0; then
     ip address add 192.0.2.2/30 dev eth0 && ip link set eth0 up || fail
@@ -27,14 +32,30 @@ if test -b /dev/vdb; then
     fi
     mkdir -p /work/root/work || fail
     for d in dev proc sys; do mount -o bind "/$d" "/work/root/$d" || fail; done
+    mount -o bind /dev/pts /work/root/dev/pts || fail
     mount -o bind /work/data /work/root/work || fail
 fi
+mode=isolated
+if grep -qw 'cells.packages=1' /proc/cmdline; then
+    mode=packages
+    export https_proxy=http://127.0.0.1:3128 HTTPS_PROXY=http://127.0.0.1:3128
+    echo 'nameserver 127.0.0.1' >/etc/resolv.conf
+    if test -b /dev/vdb; then
+        rm -f /work/root/etc/resolv.conf
+        cp /etc/resolv.conf /work/root/etc/resolv.conf || fail
+    fi
+fi
+/bin/cells-guest "$mode" </dev/null &
+helper=$!
+sleep 0.05
+kill -0 "$helper" || fail
 echo CELLS_READY
 while read -r nonce payload; do
     if [ "$nonce" = halt ]; then
+        kill "$helper" 2>/dev/null
         sync
         if test -b /dev/vdb; then
-            for d in work sys proc dev; do umount "/work/root/$d" 2>/dev/null; done
+            for d in work sys proc dev/pts dev; do umount "/work/root/$d" 2>/dev/null; done
         fi
         for i in $(seq 1 20); do
             umount /work 2>/dev/null && break

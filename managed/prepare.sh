@@ -11,11 +11,10 @@ mkdir -p "$base/snapshots"
 tmp=$(mktemp -d "$base/.prepare-XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 cd "$tmp"
-mkdir -p assets root/{bin,dev,proc,sys,tmp,work}
+mkdir assets
 cp "$pilot"/{firecracker,vmlinux} assets/
-cp /usr/bin/busybox root/bin/
-install -m 755 "$here/init" root/init
-(cd root && find . -print0 | cpio --quiet --null -o --format=newc --owner=0:0 | gzip -1) >assets/initrd.gz
+bash "$here/bundle.sh" "${CELLS_GUEST:?absolute path to static guest binary}" "$tmp/bundle"
+cp bundle/initrd.gz assets/
 url=https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release
 file=ubuntu-base-24.04.5-base-amd64.tar.gz
 digest=e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86
