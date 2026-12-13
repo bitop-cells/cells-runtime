@@ -307,7 +307,25 @@ fn number(cmd: &mut Command) -> Result<u64> {
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| err("capacity unavailable"))
 }
+#[cfg(any(test, target_arch = "aarch64"))]
+fn scratch_limit(logical: u32, free_bytes: u64, existing_blocks: u64) -> u32 {
+    // df excludes the blocks already allocated to a stopped disk. Those
+    // blocks stay in place when restarting. Charge only its remaining growth.
+    let usable = free_bytes.saturating_add(existing_blocks.saturating_mul(512));
+    (usable / GIB).saturating_sub(1).min(logical.into()) as u32
+}
+
+#[test]
+fn restarting_a_sparse_disk_does_not_charge_written_blocks_twice() {
+    assert_eq!(scratch_limit(48, 26 * GIB, 20 * GIB / 512), 45);
+    assert_eq!(scratch_limit(48, 26 * GIB, 0), 25);
+    assert_eq!(scratch_limit(12, 26 * GIB, 20 * GIB / 512), 12);
+    assert_eq!(scratch_limit(48, GIB / 2, 0), 0);
+}
+
 fn capacity(base: &Path, skip: Option<&str>) -> Result<(Resources, bool)> {
+    #[cfg(target_arch = "aarch64")]
+    let mut existing_blocks = 0;
     let mut free = POOL;
     let mut present = true;
     for cell in inventory(base)? {
@@ -320,6 +338,10 @@ fn capacity(base: &Path, skip: Option<&str>) -> Result<(Resources, bool)> {
             cost.memory_mib = 0
         }
         if Some(cell.id.as_str()) == skip {
+            #[cfg(target_arch = "aarch64")]
+            {
+                existing_blocks = cell.dir().join("scratch.ext4").symlink_metadata()?.blocks();
+            }
             cost.scratch_gib = 0
         }
         free = free.checked_sub(cost).ok_or_else(|| err("over budget"))?;
@@ -345,23 +367,23 @@ fn capacity(base: &Path, skip: Option<&str>) -> Result<(Resources, bool)> {
         Command::new("/usr/bin/df")
             .args(["--output=avail", "-B1"])
             .arg(base),
-    )? / GIB;
+    )?;
     // The ARM store is a dedicated, preallocated 48 GiB filesystem.
     // Keep 1 GiB for metadata and serial logs. The shared x86 volume
     // retains its existing 64 GiB headroom check.
     #[cfg(target_arch = "aarch64")]
     let disk_ready = {
-        free.scratch_gib = free.scratch_gib.min(disk.saturating_sub(1).min(48) as u32);
+        free.scratch_gib = scratch_limit(free.scratch_gib, disk, existing_blocks);
         base.metadata()?.dev()
             != base
                 .parent()
                 .ok_or_else(|| err("no parent"))?
                 .metadata()?
                 .dev()
-            && disk >= 2
+            && disk >= GIB
     };
     #[cfg(target_arch = "x86_64")]
-    let disk_ready = disk >= 64;
+    let disk_ready = disk >= 64 * GIB;
     let accepting = present
         && !base.join("drain").try_exists()?
         && Path::new("/dev/kvm").exists()
