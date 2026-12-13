@@ -5,6 +5,14 @@ uses `src/pilot/managed.rs` alongside the original single-slot pilot.
 Clone cells-core as a sibling for both. See [agent installation](https://github.com/bitop-cells/cells-agent)
 for managed guest preparation, Ubuntu Base and lease supervision.
 
+Managed Cells use a static Rust guest helper over Firecracker vsock. Build it
+separately with static CRT, not inside the main agent build. managed/bundle.sh
+packages it with static BusyBox, matching Ubuntu guest vsock modules and the
+distribution Mozilla roots (not local certificates). Requires ca-certificates,
+zstd and Python 3. Verify the signed initrd hash before installation. The
+host uses a per-VM Unix socket; only --network packages gets a CONNECT/DNS
+broker. For transfer, terminal and image limits see [development](https://github.com/bitop-cells/cells-docs/blob/main/DEVELOPMENT.md).
+
 ## Original standalone mode
 
 A standalone Linux x86-64 pilot for Bitop Cells. The Rust library launches a
