@@ -38,11 +38,21 @@ fi
 mode=isolated
 if grep -qw 'cells.packages=1' /proc/cmdline; then
     mode=packages
+    # glibc AI_ADDRCONFIG needs a non-127 address. No NIC or default route.
+    ip address add 192.0.2.2/32 dev lo || fail
     export https_proxy=http://127.0.0.1:3128 HTTPS_PROXY=http://127.0.0.1:3128
     echo 'nameserver 127.0.0.1' >/etc/resolv.conf
     if test -b /dev/vdb; then
         rm -f /work/root/etc/resolv.conf
         cp /etc/resolv.conf /work/root/etc/resolv.conf || fail
+        mkdir -p /work/root/etc/ssl/certs || fail
+        roots=/work/root/etc/ssl/certs/ca-certificates.crt
+        if ! test -e "$roots"; then cp /etc/ssl/certs/ca-certificates.crt "$roots" || fail; fi
+        sources=/work/root/etc/apt/sources.list.d/ubuntu.sources
+        if test -f "$sources"; then
+            sed -i -e 's!^URIs: http://archive\.ubuntu\.com/!URIs: https://archive.ubuntu.com/!' \
+                   -e 's!^URIs: http://security\.ubuntu\.com/!URIs: https://security.ubuntu.com/!' "$sources" || fail
+        fi
     fi
 fi
 /bin/cells-guest "$mode" </dev/null &

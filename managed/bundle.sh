@@ -13,6 +13,22 @@ mkdir -m 700 "$out"
 cd "$out"
 mkdir -p root/{bin,dev,proc,sys,tmp,work,etc}
 cp /usr/bin/busybox root/bin/
+# Use only the distribution's Mozilla roots. Never include site or user CAs.
+test -z "$(dpkg --verify ca-certificates)"
+mkdir -p root/etc/ssl/certs
+python3 - <<'PY'
+from pathlib import Path
+import subprocess
+paths = sorted(Path(item) for item in subprocess.check_output(
+    ['dpkg-query','-L','ca-certificates'],text=True).splitlines()
+    if item.startswith('/usr/share/ca-certificates/mozilla/') and item.endswith('.crt'))
+if not paths or any(p.is_symlink() or not p.is_file() for p in paths):
+    raise SystemExit("missing package trust roots")
+Path("root/etc/ssl/certs/ca-certificates.crt").write_bytes(
+    b''.join(p.read_bytes().rstrip()+b'\n' for p in paths))
+PY
+chmod 755 root/etc root/etc/ssl root/etc/ssl/certs
+chmod 644 root/etc/ssl/certs/ca-certificates.crt
 install -m 755 "$guest" root/bin/cells-guest
 install -m 755 "$here/init" root/init
 for mod in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport; do
