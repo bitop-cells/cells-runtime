@@ -6,15 +6,18 @@
 //!
 //! Fixture only. Each Firecracker vsock is modelled by a private `UnixStream`
 //! pair: the guest end of a source attachment and, for a dial, the destination
-//! guest's in-VM helper, which answers the `CONNECT 8001` handshake and the
-//! port acknowledgement. Every endpoint lives on one host. Destination
+//! guest's in-VM helper, which answers the `CONNECT 8002` handshake and the
+//! port acknowledgement. After that one-byte ack each guest end speaks the
+//! shared `Framed` codec, so a graceful half-close is an explicit end-of-stream
+//! frame rather than a socket shutdown; the host copies those bytes unchanged.
+//! Every endpoint lives on one host. Destination
 //! services are real ephemeral loopback listeners and the private PostgreSQL
 //! socket. No VM, worker, deployment or credential is involved.
 use cells_core::project::{
     Member, Project,
     network::{Endpoint, Policy, Rule},
 };
-use cells_runtime::project::Window;
+use cells_runtime::project::{Window, framing::Framed};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
@@ -81,7 +84,7 @@ fn wait(mut done: impl FnMut() -> bool) -> bool {
 
 trait Duplex: Read + Write + Send + Sized + 'static {
     fn dup(&self) -> io::Result<Self>;
-    fn close(&self, how: Shutdown);
+    fn close(&mut self, how: Shutdown);
     fn untimed(&self) -> io::Result<()>;
 }
 
@@ -91,7 +94,7 @@ macro_rules! duplex {
             fn dup(&self) -> io::Result<Self> {
                 self.try_clone()
             }
-            fn close(&self, how: Shutdown) {
+            fn close(&mut self, how: Shutdown) {
                 let _ = self.shutdown(how);
             }
             fn untimed(&self) -> io::Result<()> {
@@ -104,13 +107,68 @@ macro_rules! duplex {
 duplex!(TcpStream);
 duplex!(UnixStream);
 
+/// A guest's vsock stream after the one-byte ack. Each direction wraps its own
+/// clone of the socket; `copy` only ever reads `rx` or writes `tx` of one
+/// value. A half-close is `Framed::finish`; an abort shuts the socket itself.
+struct Framing {
+    rx: Framed<UnixStream>,
+    tx: Framed<UnixStream>,
+    raw: UnixStream,
+}
+
+impl Framing {
+    /// Wraps a socket that has not carried any framed bytes yet.
+    fn new(raw: UnixStream) -> io::Result<Self> {
+        Ok(Framing {
+            rx: Framed::new(raw.try_clone()?),
+            tx: Framed::new(raw.try_clone()?),
+            raw,
+        })
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.tx.finish()
+    }
+}
+
+impl Read for Framing {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.rx.read(buf)
+    }
+}
+
+impl Write for Framing {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.tx.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.tx.flush()
+    }
+}
+
+impl Duplex for Framing {
+    /// Only before any framed I/O, as `splice` does: decoder state is not shared.
+    fn dup(&self) -> io::Result<Self> {
+        Framing::new(self.raw.try_clone()?)
+    }
+    fn close(&mut self, how: Shutdown) {
+        let _ = match how {
+            Shutdown::Write => self.finish(),
+            _ => self.raw.shutdown(Shutdown::Both),
+        };
+    }
+    fn untimed(&self) -> io::Result<()> {
+        self.raw.untimed()
+    }
+}
+
 /// One direction. EOF is forwarded as a half-close; an error closes both.
 fn copy(mut from: impl Duplex, mut to: impl Duplex) {
     let mut buf = [0; 16384];
     loop {
         match from.read(&mut buf) {
             Ok(0) => return to.close(Shutdown::Write),
-            Ok(n) if to.write_all(&buf[..n]).is_ok() => {}
+            Ok(n) if to.write_all(&buf[..n]).and_then(|()| to.flush()).is_ok() => {}
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
             _ => break,
         }
@@ -246,7 +304,7 @@ impl Host {
     }
 
     /// Opens the destination's Firecracker vsock UDS. The other end is that
-    /// guest's helper, listening on vsock port 8001.
+    /// guest's helper, listening on vsock port 8002.
     fn vsock(self: &Arc<Self>, dest: &Endpoint) -> io::Result<UnixStream> {
         *self
             .dials
@@ -266,15 +324,15 @@ impl Host {
         Ok(uds)
     }
 
-    /// The destination guest's side: Firecracker's `CONNECT 8001` / `OK`
+    /// The destination guest's side: Firecracker's `CONNECT 8002` / `OK`
     /// exchange, then the port, then a one-byte accept for a service that is
-    /// really listening.
+    /// really listening. Everything after the accept is framed.
     fn helper(&self, mut s: UnixStream, cell: String) -> io::Result<()> {
         s.set_read_timeout(Some(LIMIT))?;
         s.set_write_timeout(Some(LIMIT))?;
         let mut hello = [0; 13];
         s.read_exact(&mut hello)?;
-        if &hello != b"CONNECT 8001\n" {
+        if &hello != b"CONNECT 8002\n" {
             return Err(ErrorKind::InvalidData.into());
         }
         s.write_all(b"OK 1073741824\n")?;
@@ -285,11 +343,11 @@ impl Host {
         let result = match service {
             Some(Service::Tcp(addr)) => connect(addr).and_then(|up| {
                 s.write_all(&[1])?;
-                splice(s.try_clone()?, up)
+                splice(Framing::new(s.try_clone()?)?, up)
             }),
             Some(Service::Unix(path)) => UnixStream::connect(path).and_then(|up| {
                 s.write_all(&[1])?;
-                splice(s.try_clone()?, up)
+                splice(Framing::new(s.try_clone()?)?, up)
             }),
             None => Err(ErrorKind::ConnectionRefused.into()),
         };
@@ -391,17 +449,19 @@ impl Cell {
         Some(out)
     }
 
-    /// Opens a stream through the window. Err when it was not acknowledged.
-    fn dial(&self, ip: Ipv4Addr, port: u16) -> io::Result<UnixStream> {
-        let mut msg = vec![b'O'];
+    /// Opens a framed stream through the window. Err when it was not
+    /// acknowledged.
+    fn dial(&self, ip: Ipv4Addr, port: u16) -> io::Result<Framing> {
+        let mut msg = vec![b'F'];
         msg.extend_from_slice(&ip.octets());
         msg.extend_from_slice(&port.to_be_bytes());
         let admitted = self.open(&msg).and_then(|mut s| {
             let mut ack = [0];
             s.read_exact(&mut ack)?;
-            (ack == [1])
-                .then_some(s)
-                .ok_or_else(|| ErrorKind::PermissionDenied.into())
+            if ack != [1] {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            Framing::new(s)
         });
         if admitted.is_err() {
             self.host.denials.fetch_add(1, Ordering::SeqCst);
@@ -565,6 +625,8 @@ fn get_via(cell: &Cell, ip: Ipv4Addr, port: u16, path: &str) -> Option<(u16, Str
         "GET {path} HTTP/1.0\r\nHost: api.{PROJECT}.cells.internal\r\n\r\n"
     )
     .ok()?;
+    // Half-close the request; the response still has to come back.
+    s.finish().ok()?;
     let mut raw = Vec::new();
     let _ = s.read_to_end(&mut raw);
     parse_response(&raw)

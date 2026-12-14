@@ -311,7 +311,7 @@ mod tests {
             assert!(install(base, &nonce()?, &raw, |_| Ok(true)).is_err());
             let mut peer = UnixStream::connect(&incoming)?;
             peer.set_read_timeout(Some(Duration::from_secs(3)))?;
-            peer.write_all(&[b'O', 127, 64, 0, 2, 0x15, 0x38])?;
+            peer.write_all(&[b'F', 127, 64, 0, 2, 0x15, 0x38])?;
             vms[1].set_nonblocking(true)?;
             let start = Instant::now();
             let mut remote = loop {
@@ -329,7 +329,7 @@ mod tests {
             remote.set_read_timeout(Some(Duration::from_secs(3)))?;
             let mut greeting = [0; 13];
             remote.read_exact(&mut greeting)?;
-            assert_eq!(&greeting, b"CONNECT 8001\n");
+            assert_eq!(&greeting, b"CONNECT 8002\n");
             remote.write_all(b"OK 123\n")?;
             let mut port = [0; 2];
             remote.read_exact(&mut port)?;

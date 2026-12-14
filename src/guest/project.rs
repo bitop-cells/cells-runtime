@@ -3,14 +3,15 @@
 //! between guest loopback and the worker, and fails closed on any doubt.
 //!
 //! Wire formats (all integers big-endian):
-//! - inbound, host -> guest vsock 8001: `u16 port`; reply `1` only after the
-//!   guest connected to `127.0.0.1:port`, then raw bytes both ways.
+//! - inbound, host -> guest vsock 8002: `u16 port`; reply `1` only after the
+//!   guest connected to `127.0.0.1:port`, then length-prefixed frames in both directions.
 //! - DNS, guest -> worker vsock 9001: `D u16 len packet`; reply `u16 len packet`.
 //! - listeners, guest -> worker vsock 9001: `L`; reply `u16 count` (<= 32) and
 //!   `count` items of `[127, 64..=127, x, y, port_hi, port_lo]`.
-//! - outbound, guest -> worker vsock 9001: `O` and one 6-byte item; reply `1`,
-//!   then raw bytes both ways.
+//! - outbound, guest -> worker vsock 9001: `F` and one 6-byte item; reply `1`,
+//!   then length-prefixed frames in both directions.
 use cells_core::project::network::{MAX_RULES as MAX_TARGETS, project_port as port_allowed};
+use cells_runtime::project::framing::{Framed, MAX_FRAME};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, ErrorKind, Read, Write},
@@ -29,7 +30,7 @@ type Target = [u8; 6];
 
 const HOST_CID: u32 = 2;
 const ANY_CID: u32 = u32::MAX;
-const INBOUND_PORT: u32 = 8001;
+const INBOUND_PORT: u32 = 8002;
 const WORKER_PORT: u32 = 9001;
 const ACK: u8 = 1;
 
@@ -42,7 +43,7 @@ const HANDSHAKE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_secs(1);
 const ACCEPT_TICK: Duration = Duration::from_millis(100);
 const STACK: usize = 256 * 1024;
-const BUFFER: usize = 16 * 1024;
+const BUFFER: usize = MAX_FRAME;
 const LIMITS: Limits = Limits {
     tick: Duration::from_secs(1),
     idle: Duration::from_secs(120),
@@ -95,6 +96,10 @@ fn spawn(f: impl FnOnce() + Send + 'static) -> bool {
 trait Conn: Read + Write + Send + Sized + 'static {
     fn duplicate(&self) -> Result<Self>;
     fn close(&self, how: Shutdown);
+    fn finish(&mut self) -> Result<()> {
+        self.close(Shutdown::Write);
+        Ok(())
+    }
     fn timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> Result<()>;
 }
 macro_rules! conn {
@@ -115,6 +120,23 @@ macro_rules! conn {
 }
 conn!(TcpStream);
 conn!(VsockStream);
+
+// Only duplicate before either direction starts. Each pump then owns
+// its decoder or encoder until its TCP half of the channel finishes.
+impl<C: Conn> Conn for Framed<C> {
+    fn duplicate(&self) -> Result<Self> {
+        self.get_ref().duplicate().map(Framed::new)
+    }
+    fn close(&self, how: Shutdown) {
+        self.get_ref().close(how);
+    }
+    fn finish(&mut self) -> Result<()> {
+        Framed::finish(self)
+    }
+    fn timeouts(&self, read: Option<Duration>, write: Option<Duration>) -> Result<()> {
+        self.get_ref().timeouts(read, write)
+    }
+}
 
 fn target_port(t: &Target) -> u16 {
     u16::from_be_bytes([t[4], t[5]])
@@ -221,7 +243,12 @@ fn pump<R: Conn, W: Conn>(mut src: R, mut dst: W, flow: &Flow, lim: Limits) {
             return abort(&src, &dst);
         }
         match src.read(&mut buf) {
-            Ok(0) => return dst.close(Shutdown::Write),
+            Ok(0) => {
+                if dst.finish().is_err() {
+                    abort(&src, &dst);
+                }
+                return;
+            }
             Ok(n) => {
                 total = total.saturating_add(n as u64);
                 if total > lim.cap || dst.write_all(&buf[..n]).is_err() {
@@ -281,7 +308,12 @@ fn serve_inbound<C: Conn>(mut peer: C, lim: Limits) -> Result<()> {
     let local =
         TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, port)), HANDSHAKE)?;
     peer.write_all(&[ACK])?;
-    relay(peer, local, &Arc::new(AtomicBool::new(false)), lim);
+    relay(
+        Framed::new(peer),
+        local,
+        &Arc::new(AtomicBool::new(false)),
+        lim,
+    );
     Ok(())
 }
 
@@ -300,7 +332,7 @@ fn serve_outbound<C: Conn>(
     let mut up = connect()?;
     up.timeouts(Some(HANDSHAKE), Some(HANDSHAKE))?;
     let mut frame = [0; 7];
-    frame[0] = b'O';
+    frame[0] = b'F';
     frame[1..].copy_from_slice(&target);
     up.write_all(&frame)?;
     let mut ack = [0];
@@ -308,7 +340,7 @@ fn serve_outbound<C: Conn>(
     if ack[0] != ACK || stop.load(Ordering::SeqCst) {
         return Err(invalid());
     }
-    relay(client, up, stop, lim);
+    relay(client, Framed::new(up), stop, lim);
     Ok(())
 }
 
@@ -499,6 +531,35 @@ mod tests {
         [127, b, c, d, p[0], p[1]]
     }
 
+    // Model Firecracker 1.18 swallowing guest SEND-only shutdowns.
+    struct GuestSocket(UnixStream);
+    impl Read for GuestSocket {
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl Write for GuestSocket {
+        fn write(&mut self, buf: &[u8]) -> Result<usize> {
+            self.0.write(buf)
+        }
+        fn flush(&mut self) -> Result<()> {
+            self.0.flush()
+        }
+    }
+    impl Conn for GuestSocket {
+        fn duplicate(&self) -> Result<Self> {
+            self.0.try_clone().map(Self)
+        }
+        fn close(&self, how: Shutdown) {
+            if how != Shutdown::Write {
+                self.0.close(how);
+            }
+        }
+        fn timeouts(&self, r: Option<Duration>, w: Option<Duration>) -> Result<()> {
+            self.0.timeouts(r, w)
+        }
+    }
+
     /// Exercise both real guest relays and the worker. Only the Firecracker
     /// transport is replaced with Unix socket pairs. A serial service cannot
     /// answer the next client until it sees the first client's EOF.
@@ -556,7 +617,8 @@ mod tests {
         )
         .unwrap();
         let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        for withdraw in [false, true] {
+        for case in ["close", "half-close", "withdraw"] {
+            let withdraw = case == "withdraw";
             thread::scope(|scope| {
                 let mut app = TcpStream::connect(local.local_addr().unwrap()).unwrap();
                 let (client, _) = local.accept().unwrap();
@@ -569,7 +631,7 @@ mod tests {
                     serve_outbound(
                         client,
                         t(64, 0, 2, port),
-                        || Ok(up),
+                        || Ok(GuestSocket(up)),
                         &Arc::new(AtomicBool::new(false)),
                         FAST,
                     )
@@ -578,9 +640,9 @@ mod tests {
                 let incoming = scope.spawn(move || {
                     let mut connect = [0; 13];
                     down.read_exact(&mut connect).unwrap();
-                    assert_eq!(&connect, b"CONNECT 8001\n");
-                    down.write_all(b"OK 8001\n").unwrap();
-                    serve_inbound(down, FAST)
+                    assert_eq!(&connect, b"CONNECT 8002\n");
+                    down.write_all(b"OK 8002\n").unwrap();
+                    serve_inbound(GuestSocket(down), FAST)
                 });
                 // No blocking accept before the client has proved the data path.
                 let server = &server;
@@ -602,10 +664,19 @@ mod tests {
                     db.set_read_timeout(timeout).unwrap();
                     db.write_all(b"ready\n").unwrap();
                     assert_eq!(db.read(&mut [0]).unwrap(), 0, "destination did not see EOF");
+                    if case == "half-close" {
+                        db.write_all(b"final").unwrap();
+                    }
                 });
                 let mut greeting = [0; 6];
                 app.read_exact(&mut greeting).unwrap();
                 assert_eq!(&greeting, b"ready\n");
+                if case == "half-close" {
+                    app.shutdown(Shutdown::Write).unwrap();
+                    let mut reply = Vec::new();
+                    app.read_to_end(&mut reply).unwrap();
+                    assert_eq!(reply, b"final");
+                }
                 if withdraw {
                     window.revoke();
                     assert_eq!(app.read(&mut [0]).unwrap(), 0);
@@ -856,9 +927,12 @@ mod tests {
         let mut ack = [0];
         host.read_exact(&mut ack).unwrap();
         assert_eq!(ack, [ACK]);
+        let mut host = Framed::new(host);
         host.write_all(b"ping").unwrap();
-        host.shutdown(Shutdown::Write).unwrap();
-        assert_eq!(read_all(&mut host), b"ping");
+        host.finish().unwrap();
+        let mut reply = vec![];
+        host.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"ping");
         h.join().unwrap().unwrap();
         echo.join().unwrap();
     }
@@ -911,7 +985,7 @@ mod tests {
         assert_eq!(bound.len(), MAX_TARGETS);
     }
 
-    /// A fake worker: checks the `O` frame, acknowledges, then echoes.
+    /// A fake worker: checks the `F` frame, acknowledges, then echoes.
     fn fake_worker(
         target: Target,
         ack: u8,
@@ -921,12 +995,15 @@ mod tests {
             thread::spawn(move || {
                 let mut frame = [0; 7];
                 theirs.read_exact(&mut frame).unwrap();
-                assert_eq!(frame[0], b'O');
+                assert_eq!(frame[0], b'F');
                 assert_eq!(frame[1..], target);
                 theirs.write_all(&[ack]).unwrap();
+                let mut stream = Framed::new(theirs);
                 let mut v = Vec::new();
-                let _ = theirs.read_to_end(&mut v);
-                let _ = theirs.write_all(&v);
+                if stream.read_to_end(&mut v).is_ok() {
+                    let _ = stream.write_all(&v);
+                    let _ = stream.finish();
+                }
             });
             Ok(mine)
         }

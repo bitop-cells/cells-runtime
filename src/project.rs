@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+pub mod framing;
+
 const HANDSHAKE: Duration = Duration::from_secs(3);
 const IDLE: Duration = Duration::from_secs(45);
 // A public relay costs two threads, a project stream costs one. Guest
@@ -150,7 +152,7 @@ impl Window {
                 peer.write_all(&(response.len() as u16).to_be_bytes())?;
                 peer.write_all(&response)
             }
-            b'O' => {
+            b'F' => {
                 let ip = Ipv4Addr::from(bytes::<4>(&mut peer, start)?);
                 let port = u16::from_be_bytes(bytes(&mut peer, start)?);
                 let target = SocketAddrV4::new(ip, port);
@@ -170,7 +172,7 @@ impl Window {
                 let mut remote = dial(dest)?;
                 remote.set_write_timeout(Some(HANDSHAKE))?;
                 self.check(&current)?;
-                remote.write_all(b"CONNECT 8001\n")?;
+                remote.write_all(b"CONNECT 8002\n")?;
                 let mut ack = Vec::new();
                 while ack.len() < 32 {
                     let byte = bytes::<1>(&mut remote, start)?[0];

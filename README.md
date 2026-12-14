@@ -165,10 +165,21 @@ Only the trusted controller supplies a policy through the existing pinned
 worker connection. The worker checks the marker, host, generation, VM socket,
 network, running state and expiry of each attachment. It serves a guest's
 private DNS questions and directed TCP requests through vsock port 9001.
-A permitted destination accepts a host request on vsock port 8001 and
+A permitted destination accepts a host request on vsock port 8002 and
 connects to its own loopback service. **A service listening only on localhost
 is reachable through an approved rule.** Keep application authentication
 enabled. No traffic is inspected for protocol or credentials.
+
+RC27 pairs the supervisor and guest helper. Drain project guests before
+changing either one. A framed open uses opcode `F` and destination vsock
+port 8002. Mixed versions fail before application traffic. After the
+acknowledgement each guest sends a two-byte big-endian length followed
+by up to 16 KiB of data. Zero marks the end of that direction only.
+This lets a server respond after the client finishes sending even when
+the [Firecracker bridge](https://github.com/firecracker-microvm/firecracker/blob/v1.18.0/src/vmm/src/devices/virtio/vsock/csm/connection.rs)
+cannot convey a one-way socket shutdown. A transport loss before the
+marker aborts the stream. The worker counts the frame headers against
+the existing byte limits.
 
 One policy covers the group for up to 300 seconds. The worker closes all
 paths on withdrawal, a member stop, deletion, generation change, lease
