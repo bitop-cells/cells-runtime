@@ -757,7 +757,7 @@ mod stream_dispatch_tests {
         let long = "0".repeat(33);
         let upper = "A".repeat(32);
         let mixed = format!("{}F", "0".repeat(31));
-        let prefixed = format!("c-{}", &keys[0]);
+        let prefixed = format!("c-{}", keys[0]);
         let non_hex = format!("g{}", "0".repeat(31));
         for bad in ["", &short, &long, &upper, &mixed, &prefixed, &non_hex] {
             assert!(dispatch(base, &["project-streams", bad]).is_err(), "{bad}");
