@@ -13,17 +13,17 @@ jobs:
           persist-credentials: false
       - name: Check private sibling access
         env:
-          READ_TOKEN: ${{ secrets.CELLS_READ_TOKEN }}
+          CELLS_CORE_READ_KEY: ${{ secrets.CELLS_CORE_READ_KEY }}
         run: |
-          if [[ -z "$READ_TOKEN" ]]; then
-            echo "::error::CELLS_READ_TOKEN needs read access to private sibling sources. Local ./check uses adjacent checkouts."
+          if [[ -z "$CELLS_CORE_READ_KEY" ]]; then
+            echo "::error::Missing a read-only private dependency key. Check this repository’s Actions secrets."
             exit 1
           fi
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
           repository: bitop-cells/cells-core
           ref: 7cd4a52ce1cbe3a73fcf6a8181cc0f5cc81c251b
-          token: ${{ secrets.CELLS_READ_TOKEN }}
+          ssh-key: ${{ secrets.CELLS_CORE_READ_KEY }}
           path: cells-core
           persist-credentials: false
       - name: Use the verified Rust toolchain
