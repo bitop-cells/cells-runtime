@@ -10,6 +10,7 @@
 //!   `count` items of `[127, 64..=127, x, y, port_hi, port_lo]`.
 //! - outbound, guest -> worker vsock 9001: `O` and one 6-byte item; reply `1`,
 //!   then raw bytes both ways.
+use cells_core::project::network::{MAX_RULES as MAX_TARGETS, project_port as port_allowed};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, ErrorKind, Read, Write},
@@ -30,9 +31,8 @@ const HOST_CID: u32 = 2;
 const ANY_CID: u32 = u32::MAX;
 const INBOUND_PORT: u32 = 8001;
 const WORKER_PORT: u32 = 9001;
-const PROXY_PORT: u16 = 3128;
 const ACK: u8 = 1;
-const MAX_TARGETS: usize = 32;
+
 const MAX_INBOUND: usize = 32;
 const MAX_OUTBOUND: usize = 32;
 const MAX_DNS: usize = 8;
@@ -115,10 +115,6 @@ macro_rules! conn {
 }
 conn!(TcpStream);
 conn!(VsockStream);
-
-fn port_allowed(port: u16) -> bool {
-    port >= 1024 && port != PROXY_PORT
-}
 
 fn target_port(t: &Target) -> u16 {
     u16::from_be_bytes([t[4], t[5]])
@@ -503,6 +499,126 @@ mod tests {
         [127, b, c, d, p[0], p[1]]
     }
 
+    /// Exercise both real guest relays and the worker. Only the Firecracker
+    /// transport is replaced with Unix socket pairs. A serial service cannot
+    /// answer the next client until it sees the first client's EOF.
+    #[test]
+    fn sequential_server_first_streams_release_and_withdraw() {
+        use cells_core::project::{
+            Member, Project,
+            network::{Endpoint, Policy, Rule},
+        };
+        use cells_runtime::project::Window;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let members: Vec<_> = ["api", "db"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, n)| Member {
+                name: n.into(),
+                cell_id: format!("c-{:032x}", i + 1),
+            })
+            .collect();
+        let endpoints: Vec<_> = members
+            .iter()
+            .map(|m| Endpoint {
+                cell_id: m.cell_id.clone(),
+                host: "worker".into(),
+                generation: 1,
+                expires_at: now + 180,
+            })
+            .collect();
+        let source = endpoints[0].clone();
+        let window = Window::new(
+            Policy {
+                owner: "owner".into(),
+                runner: "runner".into(),
+                issued_at: now,
+                expires_at: now + 120,
+                project: Project {
+                    name: "store".into(),
+                    revision: 1,
+                    members,
+                },
+                rules: vec![Rule {
+                    from: "api".into(),
+                    to: "db".into(),
+                    port,
+                }],
+                endpoints,
+            },
+            "worker",
+        )
+        .unwrap();
+        let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        for withdraw in [false, true] {
+            thread::scope(|scope| {
+                let mut app = TcpStream::connect(local.local_addr().unwrap()).unwrap();
+                let (client, _) = local.accept().unwrap();
+                let (up, peer) = UnixStream::pair().unwrap();
+                let (remote, mut down) = UnixStream::pair().unwrap();
+                let timeout = Some(Duration::from_secs(3));
+                app.set_read_timeout(timeout).unwrap();
+                down.set_read_timeout(timeout).unwrap();
+                let outgoing = scope.spawn(|| {
+                    serve_outbound(
+                        client,
+                        t(64, 0, 2, port),
+                        || Ok(up),
+                        &Arc::new(AtomicBool::new(false)),
+                        FAST,
+                    )
+                });
+                let host = scope.spawn(|| window.handle(peer, &source, |_| true, |_| Ok(remote)));
+                let incoming = scope.spawn(move || {
+                    let mut connect = [0; 13];
+                    down.read_exact(&mut connect).unwrap();
+                    assert_eq!(&connect, b"CONNECT 8001\n");
+                    down.write_all(b"OK 8001\n").unwrap();
+                    serve_inbound(down, FAST)
+                });
+                // No blocking accept before the client has proved the data path.
+                let server = &server;
+                let service = scope.spawn(move || {
+                    server.set_nonblocking(true).unwrap();
+                    let start = Instant::now();
+                    let mut db = loop {
+                        match server.accept() {
+                            Ok((db, _)) => break db,
+                            Err(e)
+                                if e.kind() == ErrorKind::WouldBlock
+                                    && start.elapsed() < Duration::from_secs(3) =>
+                            {
+                                thread::sleep(Duration::from_millis(5))
+                            }
+                            Err(e) => panic!("no destination connection: {e}"),
+                        }
+                    };
+                    db.set_read_timeout(timeout).unwrap();
+                    db.write_all(b"ready\n").unwrap();
+                    assert_eq!(db.read(&mut [0]).unwrap(), 0, "destination did not see EOF");
+                });
+                let mut greeting = [0; 6];
+                app.read_exact(&mut greeting).unwrap();
+                assert_eq!(&greeting, b"ready\n");
+                if withdraw {
+                    window.revoke();
+                    assert_eq!(app.read(&mut [0]).unwrap(), 0);
+                }
+                drop(app);
+                service.join().unwrap();
+                assert_eq!(host.join().unwrap().is_err(), withdraw);
+                incoming.join().unwrap().unwrap();
+                outgoing.join().unwrap().unwrap();
+            });
+        }
+    }
+
     fn run_relay(
         lim: Limits,
         cancel: Arc<AtomicBool>,
@@ -752,7 +868,7 @@ mod tests {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
         let free = closed.local_addr().unwrap().port();
         drop(closed);
-        for port in [80, PROXY_PORT, free] {
+        for port in [80, 3128, free] {
             let (mut host, guest) = UnixStream::pair().unwrap();
             host.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let h = thread::spawn(move || serve_inbound(guest, FAST));
