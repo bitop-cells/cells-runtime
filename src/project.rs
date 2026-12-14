@@ -11,6 +11,7 @@ use std::{
 };
 
 pub mod framing;
+pub mod remote;
 
 const HANDSHAKE: Duration = Duration::from_secs(3);
 const IDLE: Duration = Duration::from_secs(45);
@@ -61,16 +62,14 @@ pub struct Window {
 }
 
 impl Window {
-    /// Called once per authorization. Same-host only until a separately
-    /// authenticated cross-host data channel exists.
+    /// The managed worker path accepts same-host grants only.
     pub fn new(policy: Policy, host: &str) -> io::Result<Self> {
+        Self::admit(policy, |p| p.endpoints.iter().all(|e| e.host == host))
+    }
+    fn admit(policy: Policy, placed: impl FnOnce(&Policy) -> bool) -> io::Result<Self> {
         let start = Instant::now();
         let t = now()?;
-        if !policy.valid()
-            || t < policy.issued_at
-            || t >= policy.expires_at
-            || !policy.endpoints.iter().all(|e| e.host == host)
-        {
+        if !policy.valid() || t < policy.issued_at || t >= policy.expires_at || !placed(&policy) {
             return Err(denied());
         }
         Ok(Self {
@@ -121,104 +120,164 @@ impl Window {
         reservation: impl Sized,
     ) -> io::Result<()> {
         let start = Instant::now();
-        fn bytes<const N: usize>(stream: &mut UnixStream, start: Instant) -> io::Result<[u8; N]> {
-            let mut buf = [0; N];
-            read_until(stream, &mut buf, start)?;
-            Ok(buf)
-        }
+        let Some((dest, port)) = self.request(&mut peer, source, &current, start, |_| true)? else {
+            return Ok(());
+        };
+        let _slots = self.slots(source)?;
+        drop(reservation);
+        let mut remote = dial(dest)?;
+        self.connect(&mut remote, source, dest, port, &current, start)?;
+        self.check(&current)?;
+        peer.write_all(&[1])?;
+        self.relay(peer, remote, &current, Transport::Local)
+    }
+
+    /// Answer a guest L or D request. For F return the permitted destination
+    /// and port, leaving the connection and its acknowledgement to the caller.
+    fn request(
+        &self,
+        peer: &mut UnixStream,
+        source: &Endpoint,
+        current: &impl Fn(&Policy) -> bool,
+        start: Instant,
+        reachable: impl Fn(&Endpoint) -> bool,
+    ) -> io::Result<Option<(&Endpoint, u16)>> {
         peer.set_write_timeout(Some(HANDSHAKE))?;
-        let op = bytes::<1>(&mut peer, start)?[0];
+        let op = bytes::<1>(peer, start)?[0];
         let p = &self.policy;
         match op {
             b'L' => {
-                let routes = p.routes(self.check(&current)?, source);
+                let mut routes = p.routes(self.check(current)?, source);
+                routes.retain(|(_, dest)| reachable(dest));
                 let mut out = (routes.len() as u16).to_be_bytes().to_vec();
                 for (target, _) in routes {
                     out.extend_from_slice(&target.ip().octets());
                     out.extend_from_slice(&target.port().to_be_bytes());
                 }
-                peer.write_all(&out)
+                peer.write_all(&out)?;
+                Ok(None)
             }
             b'D' => {
-                let n = u16::from_be_bytes(bytes(&mut peer, start)?) as usize;
+                let n = u16::from_be_bytes(bytes(peer, start)?) as usize;
                 if !(17..=512).contains(&n) {
                     return Err(denied());
                 }
                 let mut query = vec![0; n];
-                read_until(&mut peer, &mut query, start)?;
+                read_until(peer, &mut query, start)?;
                 let response = p
-                    .dns(self.check(&current)?, source, &query)
+                    .dns_for_routes(self.check(current)?, source, &query, reachable)
                     .ok_or_else(denied)?;
                 peer.write_all(&(response.len() as u16).to_be_bytes())?;
-                peer.write_all(&response)
+                peer.write_all(&response)?;
+                Ok(None)
             }
             b'F' => {
-                let ip = Ipv4Addr::from(bytes::<4>(&mut peer, start)?);
-                let port = u16::from_be_bytes(bytes(&mut peer, start)?);
+                let ip = Ipv4Addr::from(bytes::<4>(peer, start)?);
+                let port = u16::from_be_bytes(bytes(peer, start)?);
                 let target = SocketAddrV4::new(ip, port);
                 let (_, dest) = p
-                    .routes(self.check(&current)?, source)
+                    .routes(self.check(current)?, source)
                     .into_iter()
-                    .find(|(a, _)| *a == target)
+                    .find(|(a, dest)| *a == target && reachable(dest))
                     .ok_or_else(denied)?;
-                let idx = p
-                    .endpoints
-                    .iter()
-                    .position(|e| e == source)
-                    .ok_or_else(denied)?;
-                let _source = Slot::take(&self.sources[idx], 10, 1)?;
-                let _slot = Slot::shared(1)?;
-                drop(reservation);
-                let mut remote = dial(dest)?;
-                remote.set_write_timeout(Some(HANDSHAKE))?;
-                self.check(&current)?;
-                remote.write_all(b"CONNECT 8002\n")?;
-                let mut ack = Vec::new();
-                while ack.len() < 32 {
-                    let byte = bytes::<1>(&mut remote, start)?[0];
-                    if byte == b'\n' {
-                        break;
-                    }
-                    ack.push(byte);
-                }
-                if ack.len() >= 32
-                    || ack.len() <= 3
-                    || !ack.starts_with(b"OK ")
-                    || !ack[3..].iter().all(u8::is_ascii_digit)
-                {
-                    return Err(denied());
-                }
-                if !p.permits(self.check(&current)?, source, dest, port) {
-                    return Err(denied());
-                }
-                remote.write_all(&port.to_be_bytes())?;
-                if bytes::<1>(&mut remote, start)? != [1] {
-                    return Err(denied());
-                }
-                self.check(&current)?;
-                peer.write_all(&[1])?;
-                peer.set_nonblocking(true)?;
-                remote.set_nonblocking(true)?;
-                let mut up = Direction::new(32 << 20);
-                let mut down = Direction::new(128 << 20);
-                let mut last = Instant::now();
-                while !up.closed || !down.closed {
-                    self.check(&current)?;
-                    let sent = up.pump(&mut peer, &mut remote)?;
-                    let received = down.pump(&mut remote, &mut peer)?;
-                    if sent || received {
-                        last = Instant::now();
-                    } else if last.elapsed() >= IDLE {
-                        return Err(denied());
-                    } else {
-                        std::thread::sleep(Duration::from_millis(4));
-                    }
-                }
-                Ok(())
+                Ok(Some((dest, port)))
             }
             _ => Err(denied()),
         }
     }
+
+    /// Hold one of the local endpoint's streams and one of the worker's.
+    fn slots(&self, local: &Endpoint) -> io::Result<(Slot<'_>, Slot<'static>)> {
+        let idx = self
+            .policy
+            .endpoints
+            .iter()
+            .position(|e| e == local)
+            .ok_or_else(denied)?;
+        Ok((Slot::take(&self.sources[idx], 10, 1)?, Slot::shared(1)?))
+    }
+
+    /// Open the port inside the destination guest over its Firecracker UDS.
+    fn connect(
+        &self,
+        remote: &mut UnixStream,
+        source: &Endpoint,
+        dest: &Endpoint,
+        port: u16,
+        current: &impl Fn(&Policy) -> bool,
+        start: Instant,
+    ) -> io::Result<()> {
+        remote.set_write_timeout(Some(HANDSHAKE))?;
+        self.check(current)?;
+        remote.write_all(b"CONNECT 8002\n")?;
+        let mut ack = Vec::new();
+        while ack.len() < 32 {
+            let byte = bytes::<1>(remote, start)?[0];
+            if byte == b'\n' {
+                break;
+            }
+            ack.push(byte);
+        }
+        if ack.len() >= 32
+            || ack.len() <= 3
+            || !ack.starts_with(b"OK ")
+            || !ack[3..].iter().all(u8::is_ascii_digit)
+        {
+            return Err(denied());
+        }
+        if !self
+            .policy
+            .permits(self.check(current)?, source, dest, port)
+        {
+            return Err(denied());
+        }
+        remote.write_all(&port.to_be_bytes())?;
+        if bytes::<1>(remote, start)? != [1] {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
+    /// Carry the opaque stream until both directions end. Every pass rechecks
+    /// the authorization, so a withdrawal drops whatever is still buffered.
+    fn relay(
+        &self,
+        mut peer: UnixStream,
+        mut remote: UnixStream,
+        current: &impl Fn(&Policy) -> bool,
+        transport: Transport,
+    ) -> io::Result<()> {
+        peer.set_nonblocking(true)?;
+        remote.set_nonblocking(true)?;
+        let mut up = Direction::new(32 << 20);
+        let mut down = Direction::new(128 << 20);
+        let mut last = Instant::now();
+        while !up.closed || !down.closed {
+            self.check(current)?;
+            let sent = up.pump(&mut peer, &mut remote)?;
+            let received = down.pump(&mut remote, &mut peer)?;
+            // A TCP FIN travels inside the framed protocol. Either raw
+            // socket closing on a split path terminates the whole stream,
+            // including the opposite worker's slot, even for idle guests.
+            if matches!(transport, Transport::Split) && (up.closed || down.closed) {
+                break;
+            }
+            if sent || received {
+                last = Instant::now();
+            } else if last.elapsed() >= IDLE {
+                return Err(denied());
+            } else {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn bytes<const N: usize>(stream: &mut UnixStream, start: Instant) -> io::Result<[u8; N]> {
+    let mut buf = [0; N];
+    read_until(stream, &mut buf, start)?;
+    Ok(buf)
 }
 
 fn read_until(s: &mut UnixStream, mut buf: &mut [u8], start: Instant) -> io::Result<()> {
@@ -232,6 +291,11 @@ fn read_until(s: &mut UnixStream, mut buf: &mut [u8], start: Instant) -> io::Res
         buf = &mut buf[n..];
     }
     Ok(())
+}
+
+enum Transport {
+    Local,
+    Split,
 }
 
 struct Direction {

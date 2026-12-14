@@ -714,6 +714,7 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
     }
     match args {
         ["project-open", key, policy] => connections::open(base, key, policy),
+        ["project-split", key, policy] => connections::open_split(base, key, policy),
         ["reconcile"] => Ok(json!({"ok":true})),
         ["drain"] => {
             File::create(base.join("drain"))?;

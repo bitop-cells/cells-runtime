@@ -162,11 +162,11 @@ def pg_bin():
     return os.path.dirname(os.path.realpath(found))
 
 
-def sandbox():
+def sandbox(script=__file__):
     """Re-executes this driver where only loopback and Unix sockets work."""
     if os.environ.get(SANDBOXED) == "1":
         return
-    argv = [sys.executable, "-B", os.path.abspath(__file__)] + sys.argv[1:]
+    argv = [sys.executable, "-B", os.path.abspath(script)] + sys.argv[1:]
     env = dict(os.environ, **{SANDBOXED: "1"})
     if sys.platform == "darwin":
         profile = ("(version 1)(allow default)(deny network-outbound (remote ip))"
@@ -211,7 +211,7 @@ def main():
     print("no temporary assets retained", flush=True)
 
 
-def run_acceptance(pg_bin):
+def run_acceptance(pg_bin, *, crate=CRATE):
     env = clean_env(pg_bin)
     version = run([os.path.join(pg_bin, "postgres"), "--version"], env)
     if " 17." not in version:
@@ -270,7 +270,7 @@ def run_acceptance(pg_bin):
             result = subprocess.run(
                 ["cargo", "test", "--locked", "--test", "project_app", "--", "--ignored",
                  "--exact", "isolated_application_acceptance", "--nocapture"],
-                cwd=CRATE, env=test_env, text=True, timeout=900,
+                cwd=crate, env=test_env, text=True, timeout=900,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )
         finally:
@@ -280,7 +280,7 @@ def run_acceptance(pg_bin):
         if result.returncode != 0 or "test result: ok. 1 passed; 0 failed;" not in result.stdout:
             with open(log) as f:
                 print("--- postgres log ---\n" + f.read()[-4000:])
-            sys.exit("RC26 application acceptance failed")
+            sys.exit("application acceptance failed")
     finally:
         if started:
             ctl = [os.path.join(pg_bin, "pg_ctl"), "-D", data]

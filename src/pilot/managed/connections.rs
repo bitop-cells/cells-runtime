@@ -1,14 +1,19 @@
 //! Controller-issued, short-lived project rules. The serialized supervisor is
 //! the only writer. No state survives a supervisor restart or creates a route.
 use super::*;
-use crate::project::Window;
+use crate::project::{Slot, Window};
 use cells_core::project::network::{Endpoint, Policy};
 use std::{
     collections::BTreeMap,
     os::unix::net::{UnixListener, UnixStream},
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, Weak, atomic::AtomicUsize},
     thread,
 };
+
+mod split;
+
+// Guest discovery budget, shared by same-host and split sessions.
+static CONTROL: AtomicUsize = AtomicUsize::new(0);
 
 type Pin = (u64, u64, i64, i64);
 fn pin(m: &fs::Metadata) -> Pin {
@@ -68,16 +73,33 @@ struct Binding {
     record: Pin,
     incoming: Pin,
 }
+enum Grant {
+    Local(Window),
+    Split(split::Trial),
+}
 struct Session {
     base: PathBuf,
     enable: Pin,
-    window: Window,
+    grant: Grant,
     bindings: Vec<Binding>,
+    // The split trial's private link socket.
+    link: Option<(PathBuf, Pin)>,
 }
 impl Session {
+    fn revoke(&self) {
+        match &self.grant {
+            Grant::Local(window) => window.revoke(),
+            Grant::Split(trial) => trial.revoke(),
+        }
+    }
+
     fn intact(&self) -> bool {
         fs::symlink_metadata(self.base.join("project.enabled"))
             .is_ok_and(|m| pin(&m) == self.enable)
+            && self
+                .link
+                .as_ref()
+                .is_none_or(|(path, pin)| socket(path).ok() == Some(*pin))
             && self.bindings.iter().all(|b| {
                 let dir = self.base.join(&b.endpoint.cell_id);
                 matches!(dir.join("deleting").try_exists(), Ok(false))
@@ -91,19 +113,23 @@ impl Session {
     }
 
     fn serve(self: Arc<Self>, sockets: Vec<UnixListener>) {
-        while self.window.check(&|_| self.intact()).is_ok() {
+        let Grant::Local(window) = &self.grant else {
+            return;
+        };
+        while window.check(&|_| self.intact()).is_ok() {
             for (index, listener) in sockets.iter().enumerate() {
                 match listener.accept() {
                     Ok((peer, _)) => {
-                        static CONTROL: std::sync::atomic::AtomicUsize =
-                            std::sync::atomic::AtomicUsize::new(0);
-                        let Ok(slot) = crate::project::Slot::take(&CONTROL, 4, 1) else {
+                        let Ok(slot) = Slot::take(&CONTROL, 4, 1) else {
                             continue;
                         };
                         let session = self.clone();
                         let _ = thread::Builder::new().spawn(move || {
+                            let Grant::Local(window) = &session.grant else {
+                                return;
+                            };
                             let source = &session.bindings[index].endpoint;
-                            let _ = session.window.preflight(
+                            let _ = window.preflight(
                                 peer,
                                 source,
                                 |_| session.intact(),
@@ -114,14 +140,14 @@ impl Session {
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
                     Err(_) => {
-                        self.window.revoke();
+                        window.revoke();
                         return;
                     }
                 }
             }
             thread::sleep(Duration::from_millis(12));
         }
-        self.window.revoke();
+        window.revoke();
     }
 }
 
@@ -141,7 +167,7 @@ fn retire(wait: bool, filter: impl Fn(&str, &Session) -> bool) -> Result<()> {
         if !filter(key, &session) {
             continue;
         }
-        session.window.revoke();
+        session.revoke();
         drop(session);
         while wait && weak.strong_count() != 0 {
             if start.elapsed() >= Duration::from_secs(4) {
@@ -172,6 +198,64 @@ pub(super) fn open(base: &Path, key: &str, raw: &str) -> Result<Value> {
         Ok(cell.observed()?["state"] == "running")
     })
 }
+pub(super) fn open_split(base: &Path, key: &str, raw: &str) -> Result<Value> {
+    split::install(base, key, raw, |cell| {
+        Ok(cell.observed()?["state"] == "running")
+    })
+}
+
+type Sessions = BTreeMap<String, Weak<Session>>;
+
+/// Refuse a key or a local Cell that any live session already holds.
+fn claim<'a>(
+    sessions: &mut Sessions,
+    key: &str,
+    mut cells: impl Iterator<Item = &'a Endpoint>,
+) -> Result<()> {
+    sessions.retain(|_, session| session.strong_count() != 0);
+    let held: Vec<_> = sessions.values().filter_map(Weak::upgrade).collect();
+    if sessions.contains_key(key)
+        || cells.any(|e| {
+            held.iter()
+                .any(|s| s.bindings.iter().any(|b| b.endpoint.cell_id == e.cell_id))
+        })
+    {
+        return Err(err("project already active"));
+    }
+    Ok(())
+}
+
+/// Bind one running local Cell's guest socket and pin its attachment.
+fn attach(
+    base: &Path,
+    endpoint: Endpoint,
+    running: &impl Fn(&Pilot) -> Result<bool>,
+) -> Result<(UnixListener, Binding)> {
+    let cell = load(base, &endpoint.cell_id)?;
+    let r = cell.record();
+    if r.generation != endpoint.generation
+        || r.expires_at != endpoint.expires_at
+        || r.spec.network != "project"
+        || !running(&cell)?
+    {
+        return Err(err("project attachment unavailable"));
+    }
+    let dir = cell.dir();
+    let path = dir.join("vsock_9001");
+    if path.try_exists()? {
+        socket(&path)?;
+        fs::remove_file(&path)?;
+    }
+    let listener = UnixListener::bind(&path)?;
+    listener.set_nonblocking(true)?;
+    let binding = Binding {
+        endpoint,
+        vm: socket(&dir.join("vsock"))?,
+        incoming: socket(&path)?,
+        record: pin(&dir.join("record.json").symlink_metadata()?),
+    };
+    Ok((listener, binding))
+}
 
 fn install(
     base: &Path,
@@ -188,54 +272,25 @@ fn install(
     let mut sessions = ACTIVE
         .lock()
         .map_err(|_| err("project registry unavailable"))?;
-    sessions.retain(|_, session| session.strong_count() != 0);
-    if sessions.contains_key(key)
-        || sessions.values().filter_map(Weak::upgrade).any(|s| {
-            s.bindings.iter().any(|b| {
-                policy
-                    .endpoints
-                    .iter()
-                    .any(|e| e.cell_id == b.endpoint.cell_id)
-            })
-        })
-    {
-        return Err(err("project already active"));
-    }
+    claim(&mut sessions, key, policy.endpoints.iter())?;
     let mut sockets = Vec::new();
     let mut bindings = Vec::new();
     for endpoint in policy.endpoints {
-        let cell = load(base, &endpoint.cell_id)?;
-        let r = cell.record();
-        if r.generation != endpoint.generation
-            || r.expires_at != endpoint.expires_at
-            || r.spec.network != "project"
-            || !running(&cell)?
-        {
-            return Err(err("project attachment unavailable"));
-        }
-        let dir = cell.dir();
-        let path = dir.join("vsock_9001");
-        if path.try_exists()? {
-            socket(&path)?;
-            fs::remove_file(&path)?;
-        }
-        let listener = UnixListener::bind(&path)?;
-        listener.set_nonblocking(true)?;
+        let (listener, binding) = attach(base, endpoint, &running)?;
         sockets.push(listener);
-        bindings.push(Binding {
-            endpoint,
-            vm: socket(&dir.join("vsock"))?,
-            incoming: socket(&path)?,
-            record: pin(&dir.join("record.json").symlink_metadata()?),
-        });
+        bindings.push(binding);
     }
     let session = Arc::new(Session {
         base: base.into(),
         enable,
-        window,
+        grant: Grant::Local(window),
         bindings,
+        link: None,
     });
-    session.window.check(&|_| session.intact())?;
+    let Grant::Local(window) = &session.grant else {
+        return Err(err("project registry unavailable"));
+    };
+    window.check(&|_| session.intact())?;
     let weak = Arc::downgrade(&session);
     thread::Builder::new().spawn(move || session.serve(sockets))?;
     sessions.insert(key.to_string(), weak);

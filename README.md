@@ -148,7 +148,7 @@ relay accepts one pinned peer and returns only a fixed diagnostic marker
 after a fresh check at each end. The operator supplies test project and
 task identifiers. This does not create a controller service registry.
 
-## Same-worker project networking
+## Project networking
 
 The project profile requires AMD64 Ubuntu, a fresh disk and the project-capable
 guest bundle. Keep the profile disabled during installation. A worker
@@ -185,11 +185,18 @@ One policy covers the group for up to 300 seconds. The worker closes all
 paths on withdrawal, a member stop, deletion, generation change, lease
 expiry or supervisor exit. A disconnected controller cannot extend a
 grant. The monitor tracks the worker approval, VM sockets and local records.
-A controller outage alone does not cut an existing session short. After a
+A controller outage alone leaves a same-worker session in place until expiry. After a
 worker restart request a new grant after reconciling the previous one.
 A stream closes after 45 seconds idle, 32 MiB sent or 128 MiB received.
 At most ten streams per source share sixteen worker thread slots with
 other relay traffic. DNS and listener discovery have four separate slots.
+
+For a two-worker grant the supervisor binds only its local member and a
+private Unix socket in the managed store. The outbound link bridges that
+socket to the controller. Each worker checks its own VM attachment and
+the one directed rule. Losing a control connection ends the split stream.
+The controller can read application bytes. Use application TLS for sensitive
+data. A same-worker grant keeps the traffic on that worker.
 
 Run `python3 -B tests/project_app.py` with PostgreSQL 17 on PATH for the
 offline web, API and database check. This uses the real worker stream handler
