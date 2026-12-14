@@ -42,6 +42,10 @@ impl Trial {
         self.window.revoke();
     }
 
+    pub(super) fn stream_counts(&self, current: impl Fn(&Policy) -> bool) -> Result<Vec<usize>> {
+        self.window.stream_counts(current)
+    }
+
     fn parked(&self) -> std::sync::MutexGuard<'_, VecDeque<UnixStream>> {
         self.parked.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -172,6 +176,7 @@ pub(super) fn install(
     let policy: Policy = serde_json::from_str(raw)?;
     let (host, enable) = enabled(base)?;
     let window = RemoteWindow::new(policy.clone(), &host)?;
+    let digest = policy_digest(&policy)?;
     let unsupported = || err("unsupported project placement");
     let ([a, b], [rule]) = (policy.endpoints.as_slice(), policy.rules.as_slice()) else {
         return Err(unsupported());
@@ -217,6 +222,7 @@ pub(super) fn install(
         let session = Arc::new(Session {
             base: base.into(),
             enable,
+            digest,
             grant: Grant::Split(Trial {
                 window,
                 source: source.clone(),

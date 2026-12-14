@@ -704,6 +704,9 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
     if let ["project-close", key] = args {
         return connections::close(key);
     }
+    if let ["project-streams", keys @ ..] = args {
+        return connections::streams(base, keys);
+    }
     let health = sweep(base);
     let healthy = health.is_ok();
     if !matches!(

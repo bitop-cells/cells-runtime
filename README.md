@@ -170,6 +170,13 @@ connects to its own loopback service. **A service listening only on localhost
 is reachable through an approved rule.** Keep application authentication
 enabled. No traffic is inspected for protocol or credentials.
 
+The internal `project-streams` request accepts one to eight distinct grant
+keys. It returns only current in-memory grants for this store. A digest
+binds the counts to the exact policy and rule order. Each count starts
+after the guest acknowledgement and ends when the relay exits. DNS,
+pending handshakes and parked links never count. The read skips the
+maintenance sweep and never starts a guest command.
+
 RC27 pairs the supervisor and guest helper. Drain project guests before
 changing either one. A framed open uses opcode `F` and destination vsock
 port 8002. Mixed versions fail before application traffic. After the

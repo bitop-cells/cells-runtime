@@ -6,7 +6,10 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddrV4},
     os::unix::net::UnixStream,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -19,6 +22,12 @@ const IDLE: Duration = Duration::from_secs(45);
 // discovery uses a separate preflight budget even when this is full.
 const MAX_STREAMS: usize = 16;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+// Several integration-style unit tests simulate two workers in one process.
+// Serialize those fixtures so simultaneous test runs cannot exhaust the real
+// process-wide 16-stream pool. Production limits remain in force in tests.
+#[cfg(test)]
+pub(crate) static WORKER_PAIR: Mutex<()> = Mutex::new(());
 
 fn denied() -> io::Error {
     io::Error::new(
@@ -59,6 +68,17 @@ pub struct Window {
     deadline: Instant,
     revoked: AtomicBool,
     sources: [AtomicUsize; 8],
+    /// Established relays per directed rule, in policy.rules order. One lock
+    /// makes every read a point-in-time snapshot. It is never authority.
+    streams: Mutex<Vec<usize>>,
+}
+
+/// One established relay. Dropping it on any exit releases the count.
+struct Established<'a>(&'a Window, usize);
+impl Drop for Established<'_> {
+    fn drop(&mut self) {
+        self.0.counts()[self.1] -= 1;
+    }
 }
 
 impl Window {
@@ -74,6 +94,7 @@ impl Window {
         }
         Ok(Self {
             deadline: start + Duration::from_secs(policy.expires_at - t),
+            streams: Mutex::new(vec![0; policy.rules.len()]),
             policy,
             revoked: AtomicBool::new(false),
             sources: Default::default(),
@@ -97,6 +118,34 @@ impl Window {
             return Err(denied());
         }
         Ok(t)
+    }
+    fn counts(&self) -> MutexGuard<'_, Vec<usize>> {
+        self.streams.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Established streams on this worker, one count per directed rule in
+    /// policy.rules order. Handshakes, discovery and reserved slots are not
+    /// counted. Fails, revoking the window, once the authorization lapses.
+    pub fn stream_counts(&self, current: impl Fn(&Policy) -> bool) -> io::Result<Vec<usize>> {
+        self.check(&current)?;
+        let counts = self.counts().clone();
+        self.check(&current)?;
+        Ok(counts)
+    }
+    /// The directed rule that permits this stream. Resolved before the
+    /// acknowledgement so that accounting cannot fail an acknowledged stream.
+    pub(crate) fn rule(&self, source: &Endpoint, dest: &Endpoint, port: u16) -> io::Result<usize> {
+        let p = &self.policy;
+        let name = |e: &Endpoint| {
+            let member = p.project.members.iter().find(|m| m.cell_id == e.cell_id);
+            member.map(|m| m.name.as_str())
+        };
+        let (from, to) = (name(source), name(dest));
+        p.rules
+            .iter()
+            .position(|r| {
+                Some(r.from.as_str()) == from && Some(r.to.as_str()) == to && r.port == port
+            })
+            .ok_or_else(denied)
     }
 
     /// Handle one guest request. The caller binds source to the accepted
@@ -127,9 +176,10 @@ impl Window {
         drop(reservation);
         let mut remote = dial(dest)?;
         self.connect(&mut remote, source, dest, port, &current, start)?;
+        let rule = self.rule(source, dest, port)?;
         self.check(&current)?;
         peer.write_all(&[1])?;
-        self.relay(peer, remote, &current, Transport::Local)
+        self.relay(peer, remote, &current, Transport::Local, rule)
     }
 
     /// Answer a guest L or D request. For F return the permitted destination
@@ -240,13 +290,18 @@ impl Window {
 
     /// Carry the opaque stream until both directions end. Every pass rechecks
     /// the authorization, so a withdrawal drops whatever is still buffered.
+    /// Called only after the acknowledgement: the stream counts from here
+    /// until this returns for any reason.
     fn relay(
         &self,
         mut peer: UnixStream,
         mut remote: UnixStream,
         current: &impl Fn(&Policy) -> bool,
         transport: Transport,
+        rule: usize,
     ) -> io::Result<()> {
+        self.counts()[rule] += 1;
+        let _established = Established(self, rule);
         peer.set_nonblocking(true)?;
         remote.set_nonblocking(true)?;
         let mut up = Direction::new(32 << 20);

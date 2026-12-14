@@ -9,7 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// web and db run on worker a, api on worker b.
@@ -177,6 +177,7 @@ fn open(a: &Arc<RemoteWindow>, b: &Arc<RemoteWindow>, p: &Policy, live: &Arc<Ato
 
 #[test]
 fn stream_crosses_hosts_after_the_destination_ack_and_half_closes() {
+    let _pair = crate::project::WORKER_PAIR.lock().unwrap();
     let p = sample();
     let (a, b) = windows(&p);
     let live = Arc::new(AtomicBool::new(true));
@@ -289,6 +290,7 @@ fn destination_rejects_stale_source_wrong_host_direction_and_port() {
 
 #[test]
 fn revocation_on_either_worker_closes_both_guests() {
+    let _pair = crate::project::WORKER_PAIR.lock().unwrap();
     for end in ["source", "destination", "attachment"] {
         let p = sample();
         let (a, b) = windows(&p);
@@ -347,6 +349,7 @@ fn revocation_on_either_worker_closes_both_guests() {
 
 #[test]
 fn withdrawal_or_failure_before_the_ack_never_acknowledges_the_source_guest() {
+    let _pair = crate::project::WORKER_PAIR.lock().unwrap();
     let p = sample();
     let (web, api) = (&p.endpoints[0], &p.endpoints[1]);
     // Withdrawn while the destination dials: no guest handshake, no ACK.
@@ -399,6 +402,7 @@ fn withdrawal_or_failure_before_the_ack_never_acknowledges_the_source_guest() {
 
 #[test]
 fn expiry_closes_both_paths_and_open_streams() {
+    let _pair = crate::project::WORKER_PAIR.lock().unwrap();
     let p = sample();
     let (web, api) = (&p.endpoints[0], &p.endpoints[1]);
     for host in ["a", "b"] {
@@ -460,6 +464,7 @@ fn full_stream_pools_refuse_both_paths_without_starving_discovery() {
 
 #[test]
 fn withdrawal_with_backpressured_data_closes_without_draining() {
+    let _pair = crate::project::WORKER_PAIR.lock().unwrap();
     for end in ["source", "destination"] {
         let p = sample();
         let (a, b) = windows(&p);
@@ -517,4 +522,100 @@ fn withdrawal_with_backpressured_data_closes_without_draining() {
             ErrorKind::PermissionDenied
         );
     }
+}
+
+fn settled(w: &RemoteWindow, expected: &[usize]) {
+    let start = Instant::now();
+    while w.stream_counts(|_| true).unwrap() != expected {
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "counts never settled"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+#[test]
+fn each_worker_counts_its_half_of_an_established_stream() {
+    let _pair = crate::project::WORKER_PAIR.lock().unwrap();
+    let mut p = sample();
+    p.rules.reverse();
+    let (a, b) = windows(&p);
+    let (web, api) = (&p.endpoints[0], &p.endpoints[1]);
+    // Discovery and refused requests are never streams.
+    assert_eq!(request(&a, web, b"L").unwrap(), API);
+    request(&a, web, &dns_query()).unwrap();
+    assert!(request(&a, web, OPEN_DB).is_err());
+    assert_eq!(arrive(&b, web, api, 8001), ErrorKind::PermissionDenied);
+    assert_eq!(a.stream_counts(|_| true).unwrap(), [0, 0]);
+    assert_eq!(b.stream_counts(|_| true).unwrap(), [0, 0]);
+
+    // The destination half counts once its guest accepts and the relay is
+    // told. The source half counts only once its own guest is told.
+    let (peer, mut client) = pair();
+    let (near, mut far) = pair();
+    let (far_peer, mut relay) = pair();
+    let (remote, mut guest) = pair();
+    let (worker, policy) = (a.clone(), p.clone());
+    let source = thread::spawn(move || {
+        let web = &policy.endpoints[0];
+        worker.source(peer, web, |cur| cur == &policy, |_, _, _| Ok(near))
+    });
+    let (worker, policy) = (b.clone(), p.clone());
+    let destination = thread::spawn(move || {
+        let (web, api) = (&policy.endpoints[0], &policy.endpoints[1]);
+        worker.destination(
+            far_peer,
+            web,
+            api,
+            8000,
+            |cur| cur == &policy,
+            |_| Ok(remote),
+        )
+    });
+    client.write_all(OPEN).unwrap();
+    guest.read_exact(&mut [0; 13]).unwrap();
+    guest.write_all(b"OK 26744\n").unwrap();
+    guest.read_exact(&mut [0; 2]).unwrap();
+    assert_eq!(b.window.sources[1].load(Ordering::Acquire), 1);
+    assert_eq!(b.stream_counts(|_| true).unwrap(), [0, 0]);
+    guest.write_all(&[1]).unwrap();
+    let mut ack = [0];
+    relay.read_exact(&mut ack).unwrap();
+    settled(&b, &[0, 1]);
+    while a.window.sources[0].load(Ordering::Acquire) == 0 {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(a.stream_counts(|_| true).unwrap(), [0, 0]);
+    far.write_all(&ack).unwrap();
+    client.read_exact(&mut ack).unwrap();
+    settled(&a, &[0, 1]);
+    // Accounting takes no slot of its own.
+    assert_eq!(a.window.sources[0].load(Ordering::Acquire), 1);
+    assert_eq!(b.window.sources[1].load(Ordering::Acquire), 1);
+
+    // The relay dropping releases each half independently.
+    drop((far, relay));
+    let _ = source.join().unwrap();
+    let _ = destination.join().unwrap();
+    assert_eq!(a.stream_counts(|_| true).unwrap(), [0, 0]);
+    assert_eq!(b.stream_counts(|_| true).unwrap(), [0, 0]);
+    assert_eq!(client.read(&mut ack).unwrap(), 0);
+    assert_eq!(guest.read(&mut ack).unwrap(), 0);
+
+    // A joined stream is one on each worker. Withdrawing one worker fails
+    // its read and ends the stream, which the other worker then reports.
+    p.rules.reverse();
+    let (a, b) = windows(&p);
+    let live = Arc::new(AtomicBool::new(true));
+    let flow = open(&a, &b, &p, &live);
+    settled(&a, &[1, 0]);
+    settled(&b, &[1, 0]);
+    assert!(a.stream_counts(|_| false).is_err());
+    assert!(a.stream_counts(|_| true).is_err());
+    assert!(flow.source.join().unwrap().is_err());
+    let _ = flow.destination.join().unwrap();
+    assert_eq!(b.stream_counts(|_| true).unwrap(), [0, 0]);
+    assert_eq!(*a.window.counts(), [0, 0]);
+    assert_eq!(a.window.sources[0].load(Ordering::Acquire), 0);
+    assert_eq!(b.window.sources[1].load(Ordering::Acquire), 0);
 }

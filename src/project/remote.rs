@@ -30,6 +30,12 @@ impl RemoteWindow {
     pub fn check(&self, current: impl Fn(&Policy) -> bool) -> io::Result<()> {
         self.window.check(&current).map(drop)
     }
+    /// Established streams on this worker per directed rule, as
+    /// Window::stream_counts. Each worker counts its own half of a split
+    /// stream, so both report the same stream once it is acknowledged.
+    pub fn stream_counts(&self, current: impl Fn(&Policy) -> bool) -> io::Result<Vec<usize>> {
+        self.window.stream_counts(current)
+    }
     fn local(&self, endpoint: &Endpoint) -> bool {
         endpoint.host == self.host && self.window.policy.endpoints.contains(endpoint)
     }
@@ -64,9 +70,10 @@ impl RemoteWindow {
         if bytes::<1>(&mut relay, start)? != [1] {
             return Err(denied());
         }
+        let rule = w.rule(source, dest, port)?;
         w.check(&current)?;
         peer.write_all(&[1])?;
-        w.relay(peer, relay, &current, super::Transport::Split)
+        w.relay(peer, relay, &current, super::Transport::Split, rule)
     }
 
     /// Handle one relay connection on the destination worker. The controller
@@ -95,9 +102,10 @@ impl RemoteWindow {
         let _slots = w.slots(dest)?;
         let mut guest = dial(dest)?;
         w.connect(&mut guest, source, dest, port, &current, start)?;
+        let rule = w.rule(source, dest, port)?;
         w.check(&current)?;
         peer.write_all(&[1])?;
-        w.relay(peer, guest, &current, super::Transport::Split)
+        w.relay(peer, guest, &current, super::Transport::Split, rule)
     }
 }
 

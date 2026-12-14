@@ -376,3 +376,102 @@ fn withdrawal_with_pending_buffered_data_closes_without_draining() {
         assert_denied(&w, &p.endpoints[0]);
     }
 }
+
+fn settled(w: &Window, expected: &[usize]) {
+    let start = Instant::now();
+    while w.stream_counts(|_| true).unwrap() != expected {
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "counts never settled"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+/// Run one stream up to the destination guest's pending port answer.
+fn half_open(
+    w: &Arc<Window>,
+    p: &Policy,
+    dest: usize,
+    msg: &'static [u8],
+) -> (UnixStream, UnixStream, thread::JoinHandle<io::Result<()>>) {
+    let (peer, mut client) = pair();
+    let (remote, mut guest) = pair();
+    let (worker, policy) = (w.clone(), p.clone());
+    let handle = thread::spawn(move || {
+        worker.handle(
+            peer,
+            &policy.endpoints[0],
+            |cur| cur == &policy,
+            |endpoint| {
+                assert_eq!(endpoint, &policy.endpoints[dest]);
+                Ok(remote)
+            },
+        )
+    });
+    client.write_all(msg).unwrap();
+    let mut hello = [0; 13];
+    guest.read_exact(&mut hello).unwrap();
+    guest.write_all(b"OK 26744\n").unwrap();
+    guest.read_exact(&mut [0; 2]).unwrap();
+    (client, guest, handle)
+}
+#[test]
+fn stream_counts_follow_established_streams_per_rule() {
+    let mut p = sample();
+    for (from, to, port) in [("web", "db", 9000), ("api", "db", 9000)] {
+        p.rules.push(Rule {
+            from: from.into(),
+            to: to.into(),
+            port,
+        });
+    }
+    let w = Arc::new(Window::new(p.clone(), "worker").unwrap());
+    let src = &p.endpoints[0];
+    assert_eq!(w.stream_counts(|_| true).unwrap(), [0, 0, 0]);
+    // Listener queries, DNS and refused requests are never streams.
+    request(&w, src, b"L").unwrap();
+    request(&w, src, &dns_query()).unwrap();
+    assert!(request(&w, src, b"F\x7f\x40\0\x02\x1f\x41").is_err());
+    assert_eq!(w.stream_counts(|_| true).unwrap(), [0, 0, 0]);
+
+    // A handshake holds a slot but is not counted until the guest is told.
+    const OPEN_DB: &[u8] = &[b'F', 127, 64, 0, 3, 35, 40];
+    let (mut client, mut guest, first) = half_open(&w, &p, 2, OPEN_DB);
+    assert_eq!(w.sources[0].load(Ordering::Acquire), 1);
+    assert_eq!(w.stream_counts(|_| true).unwrap(), [0, 0, 0]);
+    guest.write_all(&[1]).unwrap();
+    client.read_exact(&mut [0]).unwrap();
+    settled(&w, &[0, 1, 0]);
+
+    // The destination guest refusing the port ends a handshake uncounted.
+    let (mut refused, mut guest2, early) = half_open(&w, &p, 1, OPEN);
+    guest2.write_all(&[0]).unwrap();
+    assert!(early.join().unwrap().is_err());
+    assert_eq!(refused.read(&mut [0]).unwrap(), 0);
+    assert_eq!(w.stream_counts(|_| true).unwrap(), [0, 1, 0]);
+
+    let live = Arc::new(AtomicBool::new(true));
+    let (c1, g1, h1) = open_stream(&w, &p, &live);
+    let (c2, _g2, h2) = open_stream(&w, &p, &live);
+    settled(&w, &[2, 1, 0]);
+    // Accounting takes no slot of its own.
+    assert_eq!(w.sources[0].load(Ordering::Acquire), 3);
+
+    // EOF and an abrupt close both release exactly their own rule.
+    client.shutdown(Shutdown::Write).unwrap();
+    guest.shutdown(Shutdown::Write).unwrap();
+    first.join().unwrap().unwrap();
+    assert_eq!(w.stream_counts(|_| true).unwrap(), [2, 0, 0]);
+    drop((c1, g1));
+    let _ = h1.join().unwrap();
+    assert_eq!(w.stream_counts(|_| true).unwrap(), [1, 0, 0]);
+
+    // A stale caller learns nothing and withdraws the window, which ends
+    // the remaining stream and releases its count and slot.
+    assert!(w.stream_counts(|_| false).is_err());
+    assert!(w.stream_counts(|_| true).is_err());
+    assert!(h2.join().unwrap().is_err());
+    drop(c2);
+    assert_eq!(*w.counts(), [0, 0, 0]);
+    assert_eq!(w.sources[0].load(Ordering::Acquire), 0);
+}

@@ -3,8 +3,9 @@
 use super::*;
 use crate::project::{Slot, Window};
 use cells_core::project::network::{Endpoint, Policy};
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     os::unix::net::{UnixListener, UnixStream},
     sync::{Arc, Mutex, Weak, atomic::AtomicUsize},
     thread,
@@ -77,9 +78,14 @@ enum Grant {
     Local(Window),
     Split(split::Trial),
 }
+fn policy_digest(policy: &Policy) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(policy)?)))
+}
+
 struct Session {
     base: PathBuf,
     enable: Pin,
+    digest: String,
     grant: Grant,
     bindings: Vec<Binding>,
     // The split trial's private link socket.
@@ -90,6 +96,13 @@ impl Session {
         match &self.grant {
             Grant::Local(window) => window.revoke(),
             Grant::Split(trial) => trial.revoke(),
+        }
+    }
+
+    fn stream_counts(&self) -> Result<Vec<usize>> {
+        match &self.grant {
+            Grant::Local(window) => window.stream_counts(|_| self.intact()),
+            Grant::Split(trial) => trial.stream_counts(|_| self.intact()),
         }
     }
 
@@ -193,6 +206,41 @@ pub(super) fn close(key: &str) -> Result<Value> {
     Ok(json!({"key":key,"active":false}))
 }
 
+pub(super) fn streams(base: &Path, keys: &[&str]) -> Result<Value> {
+    if keys.is_empty() || keys.len() > 8 {
+        return Err(err("invalid project request"));
+    }
+    let mut seen = BTreeSet::new();
+    for &key in keys {
+        if !valid(key) || !seen.insert(key) {
+            return Err(err("invalid project key"));
+        }
+    }
+    let matched: Vec<(&str, Arc<Session>)> = {
+        let sessions = ACTIVE
+            .lock()
+            .map_err(|_| err("project registry unavailable"))?;
+        keys.iter()
+            .filter_map(|&key| {
+                let session = sessions.get(key).and_then(Weak::upgrade)?;
+                (session.base == base).then_some((key, session))
+            })
+            .collect()
+    };
+    let mut rows = Vec::with_capacity(matched.len());
+    for (key, session) in matched {
+        let Ok(counts) = session.stream_counts() else {
+            continue;
+        };
+        rows.push(json!({
+            "key": key,
+            "digest": session.digest,
+            "counts": counts,
+        }));
+    }
+    Ok(json!({ "streams": rows }))
+}
+
 pub(super) fn open(base: &Path, key: &str, raw: &str) -> Result<Value> {
     install(base, key, raw, |cell| {
         Ok(cell.observed()?["state"] == "running")
@@ -269,6 +317,7 @@ fn install(
     let policy: Policy = serde_json::from_str(raw)?;
     let (host, enable) = enabled(base)?;
     let window = Window::new(policy.clone(), &host)?;
+    let digest = policy_digest(&policy)?;
     let mut sessions = ACTIVE
         .lock()
         .map_err(|_| err("project registry unavailable"))?;
@@ -283,6 +332,7 @@ fn install(
     let session = Arc::new(Session {
         base: base.into(),
         enable,
+        digest,
         grant: Grant::Local(window),
         bindings,
         link: None,
@@ -413,6 +463,340 @@ mod tests {
                 fs::remove_file(dest.join("deleting"))?;
             }
         }
+        Ok(())
+    }
+
+    fn temp_store(prefix: &str) -> Result<Store> {
+        let path = std::env::temp_dir().join(format!("{prefix}-{}", &nonce()?[..12]));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Store(path.canonicalize()?))
+    }
+
+    fn replace_file(path: &Path, body: &[u8], mode: u32) -> Result<()> {
+        let tmp = path.with_extension("next");
+        fs::write(&tmp, body)?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        fs::rename(&tmp, path)
+    }
+
+    fn open_local(
+        incoming: &Path,
+        vm: &UnixListener,
+        port: u16,
+    ) -> Result<(UnixStream, UnixStream)> {
+        let mut peer = UnixStream::connect(incoming)?;
+        peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+        peer.write_all(&[b'F', 127, 64, 0, 0x32, (port >> 8) as u8, port as u8])?;
+        let start = Instant::now();
+        let mut remote = loop {
+            match vm.accept() {
+                Ok((remote, _)) => break remote,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(3) =>
+                {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        remote.set_nonblocking(false)?;
+        remote.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut greeting = [0; 13];
+        remote.read_exact(&mut greeting)?;
+        assert_eq!(&greeting, b"CONNECT 8002\n");
+        remote.write_all(b"OK 123\n")?;
+        let mut seen_port = [0; 2];
+        remote.read_exact(&mut seen_port)?;
+        assert_eq!(u16::from_be_bytes(seen_port), port);
+        remote.write_all(&[1, 42])?;
+        let mut ack = [0; 2];
+        peer.read_exact(&mut ack)?;
+        assert_eq!(ack, [1, 42]);
+        Ok((peer, remote))
+    }
+
+    #[test]
+    fn project_streams_local_lifecycle_and_integrity() -> Result<()> {
+        let store = temp_store("ps")?;
+        let other = temp_store("ps-other")?;
+        let base = &store.0;
+        let host = base.join("project.enabled");
+        fs::write(&host, "worker\n")?;
+        fs::set_permissions(&host, fs::Permissions::from_mode(0o600))?;
+        let t = now()?;
+        let ids = [format!("c-{:032x}", 0x31), format!("c-{:032x}", 0x32)];
+        let mut vms = vec![];
+        for id in &ids {
+            let dir = base.join(id);
+            fs::create_dir(&dir)?;
+            fs::write(dir.join("id"), id)?;
+            let spec = Launch::parse("test", &["--image", "ubuntu", "--network", "project"])
+                .map_err(err)?;
+            persist(
+                &dir,
+                &Record {
+                    id: id.clone(),
+                    spec,
+                    internet_grant: None,
+                    expires_at: t + 90,
+                    generation: 1,
+                },
+            )?;
+            let vm = UnixListener::bind(dir.join("vsock"))?;
+            vm.set_nonblocking(true)?;
+            vms.push(vm);
+        }
+        let policy = json!({
+            "rules": [
+                {"port": 5432, "to": "db", "from": "api"},
+                {"port": 6379, "to": "db", "from": "api"}
+            ],
+            "endpoints": ids.iter().map(|id| json!({"cell_id": id, "host": "worker", "generation": 1, "expires_at": t + 90})).collect::<Vec<_>>(),
+            "expires_at": t + 60,
+            "issued_at": t,
+            "project": {"name": "shop", "revision": 1, "members": [{"name": "api", "cell_id": ids[0]}, {"name": "db", "cell_id": ids[1]}]},
+            "runner": "builder",
+            "owner": "alice"
+        });
+        let raw = serde_json::to_string_pretty(&policy)?;
+        let parsed: Policy = serde_json::from_str(&raw)?;
+        let canonical = serde_json::to_vec(&parsed)?;
+        assert_ne!(canonical.as_slice(), raw.as_bytes());
+        let expected_digest = format!("{:x}", Sha256::digest(&canonical));
+        assert_eq!(expected_digest.len(), 64);
+        assert!(
+            expected_digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+
+        let key = nonce()?;
+        let missing = nonce()?;
+        install(base, &key, &raw, |_| Ok(true))?;
+        assert_eq!(
+            dispatch(base, &["project-streams", &missing, &key])?,
+            json!({"streams": [{"key": key, "digest": expected_digest, "counts": [0, 0]}]})
+        );
+        assert_eq!(
+            dispatch(&other.0, &["project-streams", &key])?,
+            json!({"streams": []})
+        );
+        assert!(dispatch(base, &["project-streams", &key, &key]).is_err());
+        assert!(dispatch(base, &["project-streams", &key, "bad"]).is_err());
+
+        // Non-stream discovery and denied/failed opens never fabricate counts.
+        let incoming = base.join(&ids[0]).join("vsock_9001");
+        let mut list = UnixStream::connect(&incoming)?;
+        list.set_read_timeout(Some(Duration::from_secs(3)))?;
+        list.write_all(b"L")?;
+        let mut listed = Vec::new();
+        list.read_to_end(&mut listed)?;
+        assert!(!listed.is_empty());
+
+        let mut denied_peer = UnixStream::connect(&incoming)?;
+        denied_peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+        denied_peer.write_all(&[b'F', 127, 64, 0, 0x32, 0x27, 0x0f])?;
+        assert_eq!(denied_peer.read(&mut [0])?, 0);
+
+        let mut failed_peer = UnixStream::connect(&incoming)?;
+        failed_peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+        failed_peer.write_all(&[b'F', 127, 64, 0, 0x32, 0x15, 0x38])?;
+        let start = Instant::now();
+        let mut bad_remote = loop {
+            match vms[1].accept() {
+                Ok((remote, _)) => break remote,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(3) =>
+                {
+                    thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        bad_remote.set_nonblocking(false)?;
+        bad_remote.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut greeting = [0; 13];
+        bad_remote.read_exact(&mut greeting)?;
+        bad_remote.write_all(b"ERR\n")?;
+        drop(bad_remote);
+        assert_eq!(failed_peer.read(&mut [0])?, 0);
+        assert_eq!(
+            dispatch(base, &["project-streams", &key])?,
+            json!({"streams": [{"key": key, "digest": expected_digest, "counts": [0, 0]}]})
+        );
+
+        // Established streams report counts in policy.rules order.
+        let (peer1, remote1) = open_local(&incoming, &vms[1], 6379)?;
+        assert_eq!(
+            dispatch(base, &["project-streams", &key])?,
+            json!({"streams": [{"key": key, "digest": expected_digest, "counts": [0, 1]}]})
+        );
+        let (mut peer0, _remote0) = open_local(&incoming, &vms[1], 5432)?;
+        assert_eq!(
+            dispatch(base, &["project-streams", &key])?,
+            json!({"streams": [{"key": key, "digest": expected_digest, "counts": [1, 1]}]})
+        );
+        drop(peer1);
+        drop(remote1);
+        let start = Instant::now();
+        loop {
+            let reply = dispatch(base, &["project-streams", &key])?;
+            if reply
+                == json!({"streams": [{"key": key, "digest": expected_digest, "counts": [1, 0]}]})
+            {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "stream count did not drop: {reply}"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        close(&key)?;
+        assert_eq!(peer0.read(&mut [0])?, 0);
+        assert_eq!(
+            dispatch(base, &["project-streams", &key])?,
+            json!({"streams": []})
+        );
+
+        // Revocation and metadata integrity breaks omit the session immediately.
+        let dest = base.join(&ids[1]);
+        for case in ["withdraw", "marker", "record", "delete", "vm", "incoming"] {
+            let key = nonce()?;
+            install(base, &key, &raw, |_| Ok(true))?;
+            assert_eq!(
+                dispatch(base, &["project-streams", &key])?,
+                json!({"streams": [{"key": key, "digest": expected_digest, "counts": [0, 0]}]}),
+                "{case}"
+            );
+            match case {
+                "withdraw" => withdraw(&ids[1])?,
+                "marker" => replace_file(&host, b"worker\n", 0o600)?,
+                "record" => {
+                    let p = dest.join("record.json");
+                    replace_file(&p, &fs::read(&p)?, 0o600)?;
+                }
+                "delete" => fs::write(dest.join("deleting"), "")?,
+                "vm" => fs::remove_file(dest.join("vsock"))?,
+                "incoming" => fs::remove_file(&incoming)?,
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                dispatch(base, &["project-streams", &key])?,
+                json!({"streams": []}),
+                "{case}"
+            );
+            close(&key)?;
+            if case == "delete" {
+                fs::remove_file(dest.join("deleting"))?;
+            } else if case == "vm" {
+                let vm = UnixListener::bind(dest.join("vsock"))?;
+                vm.set_nonblocking(true)?;
+                vms[1] = vm;
+            }
+        }
+
+        // Expired sessions are skipped rather than fabricating zero counts.
+        let exp_now = now()?;
+        let mut exp_policy = policy.clone();
+        exp_policy["issued_at"] = json!(exp_now);
+        exp_policy["expires_at"] = json!(exp_now + 2);
+        let exp_raw = exp_policy.to_string();
+        let exp_digest = policy_digest(&serde_json::from_str(&exp_raw)?)?;
+        let exp_key = nonce()?;
+        install(base, &exp_key, &exp_raw, |_| Ok(true))?;
+        assert_eq!(
+            dispatch(base, &["project-streams", &exp_key])?,
+            json!({"streams": [{"key": exp_key, "digest": exp_digest, "counts": [0, 0]}]})
+        );
+        while now()? < exp_now + 2 {
+            thread::sleep(Duration::from_millis(50));
+        }
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(
+            dispatch(base, &["project-streams", &exp_key])?,
+            json!({"streams": []})
+        );
+        close(&exp_key)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod stream_dispatch_tests {
+    use super::*;
+
+    struct Store(PathBuf);
+    impl Drop for Store {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn project_streams_validates_keys_locks_and_skips_sweep() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("psd-{}", &nonce()?[..12]));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        let store = Store(path.canonicalize()?);
+        let base = &store.0;
+
+        let keys: Vec<String> = (0..9).map(|_| nonce()).collect::<Result<_>>()?;
+        assert!(dispatch(base, &["project-streams"]).is_err());
+
+        let mut nine = vec!["project-streams"];
+        nine.extend(keys.iter().map(String::as_str));
+        assert!(dispatch(base, &nine).is_err());
+
+        assert!(dispatch(base, &["project-streams", &keys[0], &keys[0]]).is_err());
+        assert!(dispatch(base, &["project-streams", &keys[0], &keys[1], &keys[0]]).is_err());
+
+        let short = "0".repeat(31);
+        let long = "0".repeat(33);
+        let upper = "A".repeat(32);
+        let mixed = format!("{}F", "0".repeat(31));
+        let prefixed = format!("c-{}", &keys[0]);
+        let non_hex = format!("g{}", "0".repeat(31));
+        for bad in ["", &short, &long, &upper, &mixed, &prefixed, &non_hex] {
+            assert!(dispatch(base, &["project-streams", bad]).is_err(), "{bad}");
+        }
+
+        // Missing keys return empty rows without fabricating zero, up to 8 keys.
+        assert_eq!(
+            dispatch(base, &["project-streams", &keys[0]])?,
+            json!({"streams": []})
+        );
+        let mut eight = vec!["project-streams"];
+        eight.extend(keys[..8].iter().map(String::as_str));
+        assert_eq!(dispatch(base, &eight)?, json!({"streams": []}));
+
+        // Dispatch runs before sweep and performs no cleanup or worker actions.
+        let residue = base.join(format!("new-c-{}", nonce()?));
+        fs::create_dir(&residue)?;
+        let marker = residue.join("unexpected");
+        fs::write(&marker, "keep")?;
+        assert_eq!(
+            dispatch(base, &["project-streams", &keys[0]])?,
+            json!({"streams": []})
+        );
+        assert!(dispatch(base, &["project-streams"]).is_err());
+        assert!(marker.exists());
+
+        // Dispatch runs under the existing store lock.
+        let lock = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(base.join("lock"))?;
+        lock.try_lock().map_err(|_| err("lock failed"))?;
+        assert!(dispatch(base, &["project-streams", &keys[0]]).is_err());
+        drop(lock);
+        assert_eq!(
+            dispatch(base, &["project-streams", &keys[0]])?,
+            json!({"streams": []})
+        );
         Ok(())
     }
 }

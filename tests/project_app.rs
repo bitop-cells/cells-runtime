@@ -256,6 +256,12 @@ impl Host {
         *window = policy.map(|p| Arc::new(Window::new(p, HOST).expect("same-host window")));
     }
 
+    fn counts(&self) -> Option<Vec<usize>> {
+        let w = self.window.lock().unwrap().clone()?;
+        w.stream_counts(|p| self.policy.lock().unwrap().as_ref() == Some(p))
+            .ok()
+    }
+
     fn route(&self, cell: &Endpoint, port: u16, service: Service) {
         if let Service::Tcp(addr) = &service {
             assert!(addr.ip().is_loopback());
@@ -795,6 +801,7 @@ fn isolated_application_acceptance() {
 
     // 1. Issue the application policy on one host.
     host.install(Some(f.issue(full.clone())));
+    assert_eq!(host.counts(), Some(vec![0, 0]));
     let api_ip = web.resolve("api").expect("web may resolve api");
     let db_ip = api.resolve("db").expect("api may resolve db");
     eprintln!("resolved api={api_ip} db={db_ip}");
@@ -878,12 +885,20 @@ fn isolated_application_acceptance() {
         Some("rows=3")
     );
     assert!(backends_reach(1));
+    assert_eq!(
+        host.counts(),
+        Some(vec![0, 1]),
+        "only the psql session is established"
+    );
     let db_dials = db_dials + 1;
     assert_eq!(host.dials(&f.db), db_dials);
 
     // 2. Exact edit: withdraw only api -> db. The idle session is cut by the
     // window before the client sends anything else; web -> api is unaffected.
+    let prior = host.window.lock().unwrap().clone().unwrap();
     host.install(Some(f.issue(vec![full[0].clone()])));
+    assert!(prior.stream_counts(|_| true).is_err());
+    assert_eq!(host.counts(), Some(vec![0]));
     assert!(backends_reach(0), "open session withdrawn");
     assert_eq!(session.ask("select 'rows=' || count(*) from items;"), None);
     let status = session.ended().expect("psql exits once its server is gone");
@@ -914,10 +929,16 @@ fn isolated_application_acceptance() {
         Some("second=1")
     );
     assert!(backends_reach(1));
+    assert_eq!(
+        host.counts(),
+        Some(vec![0, 1]),
+        "only the psql session is established"
+    );
     let (api_dials, db_dials) = (host.dials(&f.api), host.dials(&f.db));
 
     // 4. Withdraw the whole policy.
     host.install(None);
+    assert_eq!(host.counts(), None);
     assert!(backends_reach(0), "open session withdrawn");
     assert_eq!(session.ask("select 1;"), None);
     assert_ne!(session.ended().expect("psql exits"), 0);
