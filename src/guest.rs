@@ -21,6 +21,32 @@ type Result<T> = io::Result<T>;
 const MAX: u64 = 8 * 1024 * 1024;
 const BLOCK: usize = 49152;
 const TTY_IDLE: Duration = Duration::from_secs(120);
+
+// BusyBox init starts the helper asynchronously. Ignored SIGINT and SIGQUIT
+// survive exec, even for foreground jobs. Use Ubuntu's env inside the chroot
+// to restore the defaults before Bash sets up job control.
+const UBUNTU_SHELL: [&str; 3] = ["/usr/bin/env", "--default-signal=INT,QUIT", "/bin/bash"];
+
+#[cfg(all(test, target_env = "gnu"))]
+#[test]
+fn foreground_shell_restores_interrupts_ignored_by_init() {
+    use std::os::unix::process::ExitStatusExt;
+    // Ignore signals only in the child. The probe signals itself, never
+    // the caller's process group. An inherited ignore reaches exit 42.
+    let probe = |shell: &[&str]| {
+        Command::new("/bin/sh")
+            .env_clear()
+            .args(["-c", "trap '' INT QUIT; exec \"$@\"", "probe"])
+            .args(shell)
+            .args(["-c", "kill -INT $$; exit 42"])
+            .output()
+            .unwrap()
+            .status
+    };
+    assert_eq!(probe(&["/bin/bash"]).code(), Some(42));
+    assert_eq!(probe(&UBUNTU_SHELL).signal(), Some(nix::libc::SIGINT));
+}
+
 fn invalid() -> io::Error {
     io::Error::other("invalid guest request")
 }
@@ -135,13 +161,9 @@ impl Session {
             .env("HOME", "/root")
             .env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
         if Path::new("/dev/vdb").exists() {
-            cmd.args([
-                "/bin/chroot",
-                "/work/root",
-                "/bin/bash",
-                "-c",
-                "cd /work && exec /bin/bash -i",
-            ]);
+            cmd.args(["/bin/chroot", "/work/root"])
+                .args(UBUNTU_SHELL)
+                .args(["-c", "cd /work && exec /bin/bash -i"]);
         } else {
             cmd.current_dir("/work").args(["/bin/sh", "-i"]);
         }

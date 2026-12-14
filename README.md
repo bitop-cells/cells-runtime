@@ -27,6 +27,13 @@ an initrd. The helper opens both descriptors with close-on-exec. After
 verified jobs in its session. A job that creates its own session can
 outlive the terminal. Deleting the Cell remains the cleanup boundary.
 
+The managed init script starts the helper in the background. Inside the
+Ubuntu chroot, GNU `env` resets SIGINT and SIGQUIT before Bash starts.
+Keep `/usr/bin/env` with `--default-signal` support in the guest image.
+The [isolated Firecracker test](https://github.com/bitop-cells/cells-web#verify-agent-terminals-in-firecracker)
+checks that Ctrl-C interrupts a foreground `sleep` with status 130 and
+leaves the original shell usable. The BusyBox-only path is unchanged.
+
 Agent reads retain one chunk of up to 16 KiB. The next byte offset
 acknowledges it. An uncertain input write closes the PTY. A lost reply
 after a complete input write can be reconciled by reading the applied
