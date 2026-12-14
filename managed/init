@@ -55,6 +55,13 @@ if grep -qw 'cells.packages=1' /proc/cmdline; then
         fi
     fi
 fi
+if grep -qw 'cells.project=1' /proc/cmdline; then
+    test "$mode" = isolated && test -b /dev/vdb && ! test -d /sys/class/net/eth0 || fail
+    mode=project
+    ip address add 192.0.2.2/32 dev lo || fail
+    rm -f /work/root/etc/resolv.conf || fail
+    echo 'nameserver 127.0.0.1' >/work/root/etc/resolv.conf || fail
+fi
 /bin/cells-guest "$mode" </dev/null &
 helper=$!
 sleep 0.05

@@ -1,0 +1,198 @@
+use super::*;
+use cells_core::project::{Member, Project, network::Rule};
+use std::{sync::Arc, thread};
+
+fn sample() -> Policy {
+    let t = now().unwrap();
+    let members: Vec<_> = ["web", "api", "db"]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, name)| Member {
+            name: name.into(),
+            cell_id: format!("c-{:032x}", idx + 1),
+        })
+        .collect();
+    let endpoints = members
+        .iter()
+        .map(|m| Endpoint {
+            cell_id: m.cell_id.clone(),
+            host: "worker".into(),
+            generation: 1,
+            expires_at: t + 350,
+        })
+        .collect();
+    Policy {
+        owner: "owner".into(),
+        runner: "runner".into(),
+        project: Project {
+            name: "store".into(),
+            revision: 2,
+            members,
+        },
+        issued_at: t,
+        expires_at: t + 240,
+        endpoints,
+        rules: vec![Rule {
+            from: "web".into(),
+            to: "api".into(),
+            port: 8000,
+        }],
+    }
+}
+fn pair() -> (UnixStream, UnixStream) {
+    let p = UnixStream::pair().unwrap();
+    for s in [&p.0, &p.1] {
+        s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(4))).unwrap();
+    }
+    p
+}
+fn request(w: &Window, source: &Endpoint, msg: &[u8]) -> io::Result<Vec<u8>> {
+    let (peer, mut client) = pair();
+    client.write_all(msg)?;
+    client.shutdown(Shutdown::Write)?;
+    w.handle(peer, source, |_| true, |_| panic!("unexpected connection"))?;
+    let mut out = vec![];
+    client.read_to_end(&mut out)?;
+    Ok(out)
+}
+const OPEN: &[u8] = &[b'O', 127, 64, 0, 2, 31, 64];
+#[test]
+fn source_controls_visibility_and_access() {
+    let p = sample();
+    let w = Window::new(p.clone(), "worker").unwrap();
+    let src = &p.endpoints[0];
+    let db = &p.endpoints[2];
+    assert_eq!(
+        request(&w, src, b"L").unwrap(),
+        [0, 1, 127, 64, 0, 2, 31, 64]
+    );
+    assert_eq!(request(&w, db, b"L").unwrap(), [0, 0]);
+    let q = b"\x01\x23\x01\0\0\x01\0\0\0\0\0\0\x03api\x05store\x05cells\x08internal\0\0\x01\0\x01";
+    let msg = [&[b'D', 0, q.len() as u8][..], q].concat();
+    let dns = request(&w, src, &msg).unwrap();
+    assert!(dns.ends_with(&[127, 64, 0, 2]));
+    assert_eq!(request(&w, db, &msg).unwrap()[5], 3);
+    for invalid in [
+        b"O\x7f\x40\0\x03\x1f\x40".as_slice(),
+        b"O\x7f\x40\0\x02\x1f\x41",
+        b"D\x02\x01",
+        b"D\0\x10",
+        b"O",
+        b"X",
+    ] {
+        assert!(request(&w, src, invalid).is_err());
+    }
+    assert!(request(&w, db, OPEN).is_err());
+    let mut wrong = src.clone();
+    wrong.generation += 1;
+    assert!(request(&w, &wrong, OPEN).is_err());
+    w.revoke();
+    assert!(request(&w, src, b"L").is_err());
+    assert!(request(&w, src, OPEN).is_err());
+    assert!(request(&w, src, &msg).is_err());
+}
+#[test]
+fn different_host_or_expiry_is_closed() {
+    let mut p = sample();
+    p.endpoints[1].host = "other".into();
+    assert!(Window::new(p, "worker").is_err());
+    let p = sample();
+    let mut w = Window::new(p.clone(), "worker").unwrap();
+    w.deadline = Instant::now();
+    assert!(request(&w, &p.endpoints[0], OPEN).is_err());
+}
+#[test]
+fn active_streams_recheck_both_attachments_and_allow_half_close() {
+    for end in ["revocation", "guest-exit", "half-close"] {
+        let p = sample();
+        let w = Arc::new(Window::new(p.clone(), "worker").unwrap());
+        let live = Arc::new(AtomicBool::new(true));
+        let (peer, mut client) = pair();
+        let (remote, mut guest) = pair();
+        let worker = w.clone();
+        let valid = live.clone();
+        let handle = thread::spawn(move || {
+            worker.handle(
+                peer,
+                &p.endpoints[0],
+                |policy| policy == &p && valid.load(Ordering::Acquire),
+                |endpoint| {
+                    assert_eq!(endpoint, &p.endpoints[1]);
+                    Ok(remote)
+                },
+            )
+        });
+        client.write_all(OPEN).unwrap();
+        let mut hello = [0; 13];
+        guest.read_exact(&mut hello).unwrap();
+        assert_eq!(&hello, b"CONNECT 8001\n");
+        guest.write_all(b"OK 26744\n").unwrap();
+        let mut port = [0; 2];
+        guest.read_exact(&mut port).unwrap();
+        assert_eq!(u16::from_be_bytes(port), 8000);
+        guest.write_all(&[1]).unwrap();
+        let mut ack = [0];
+        client.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, [1]);
+        client.write_all(b"hello").unwrap();
+        let mut data = [0; 5];
+        guest.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"hello");
+        match end {
+            "revocation" => w.revoke(),
+            "guest-exit" => live.store(false, Ordering::Release),
+            _ => {
+                client.shutdown(Shutdown::Write).unwrap();
+                assert_eq!(guest.read(&mut data).unwrap(), 0);
+                guest.write_all(b"world").unwrap();
+                guest.shutdown(Shutdown::Write).unwrap();
+                client.read_exact(&mut data).unwrap();
+                assert_eq!(&data, b"world");
+            }
+        }
+        assert_eq!(client.read(&mut data).unwrap(), 0);
+        assert_eq!(guest.read(&mut data).unwrap(), 0);
+        assert_eq!(handle.join().unwrap().is_ok(), end == "half-close");
+    }
+}
+#[test]
+fn withdrawal_during_dial_prevents_guest_handshake() {
+    let p = sample();
+    let w = Window::new(p.clone(), "worker").unwrap();
+    let (peer, mut client) = pair();
+    let (remote, mut guest) = pair();
+    client.write_all(OPEN).unwrap();
+    assert!(
+        w.handle(
+            peer,
+            &p.endpoints[0],
+            |_| true,
+            |_| {
+                w.revoke();
+                Ok(remote)
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(guest.read(&mut [0]).unwrap(), 0);
+}
+
+#[test]
+fn a_full_source_pool_cannot_starve_listener_updates_or_dns() {
+    let p = sample();
+    let w = Window::new(p.clone(), "worker").unwrap();
+    let src = &p.endpoints[0];
+    let slots: Vec<_> = (0..10)
+        .map(|_| Slot::take(&w.sources[0], 10, 1).unwrap())
+        .collect();
+    assert!(request(&w, src, OPEN).is_err());
+    assert_eq!(
+        request(&w, src, b"L").unwrap(),
+        [0, 1, 127, 64, 0, 2, 31, 64]
+    );
+    let q = b"\x01\x23\x01\0\0\x01\0\0\0\0\0\0\x03api\x05store\x05cells\x08internal\0\0\x01\0\x01";
+    let msg = [&[b'D', 0, q.len() as u8][..], q].concat();
+    assert!(request(&w, src, &msg).unwrap().ends_with(&[127, 64, 0, 2]));
+    drop(slots);
+}

@@ -9,3 +9,6 @@ mod pilot;
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub use pilot::{managed, run};
+
+#[cfg(unix)]
+pub mod project;

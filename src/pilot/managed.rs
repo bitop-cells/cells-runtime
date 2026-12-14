@@ -17,15 +17,17 @@ const GIB: u64 = 1 << 30;
 #[cfg(target_arch = "aarch64")]
 mod arm_pool;
 mod broker;
+mod connections;
 #[cfg(target_arch = "aarch64")]
 use arm_pool::pool;
 #[cfg(target_arch = "x86_64")]
 fn pool() -> Result<Resources> {
     Ok(POOL)
 }
-const OWNED: [&str; 9] = [
+const OWNED: [&str; 10] = [
     "vsock",
     "vsock_9000",
+    "vsock_9001",
     "id",
     "config.json",
     "scratch.ext4",
@@ -67,6 +69,10 @@ impl Record {
     pub(super) fn configure(&self, assets: &Path, config: &mut Value) {
         let r = self.spec.resources;
         config["vsock"] = json!({"guest_cid":3,"uds_path":"vsock"});
+        if self.spec.network == "project" {
+            let old = config["boot-source"]["boot_args"].as_str().unwrap();
+            config["boot-source"]["boot_args"] = json!(format!("{old} cells.project=1"));
+        }
         if matches!(self.spec.network.as_str(), "packages" | "internet") {
             let old = config["boot-source"]["boot_args"].as_str().unwrap();
             config["boot-source"]["boot_args"] = json!(format!("{old} cells.packages=1"));
@@ -145,6 +151,7 @@ impl Pilot {
         self.dir().join("deleting").exists()
     }
     fn begin_delete(&self) -> Result<Value> {
+        let _ = connections::withdraw(&self.id);
         File::create(self.dir().join("deleting"))?.sync_all()?;
         File::open(self.dir())?.sync_all()?;
         self.delete()
@@ -232,7 +239,7 @@ impl Pilot {
         let r = self.record.as_mut().unwrap();
         r.generation += 1;
         persist(&dir, r)?;
-        for name in ["vsock", "vsock_9000"] {
+        for name in ["vsock", "vsock_9000", "vsock_9001"] {
             let sock = dir.join(name);
             if let Ok(meta) = sock.symlink_metadata() {
                 if !meta.file_type().is_socket() {
@@ -421,6 +428,9 @@ fn admit(base: &Path, spec: &Launch, existing: Option<&str>) -> Result<()> {
     if spec.network != "none" {
         return Err(err("this host requires network none"));
     }
+    if spec.network == "project" {
+        connections::enabled(base)?;
+    }
     let (available, accepting) = capacity(base, existing, pool()?)?;
     if !accepting {
         return Err(err("host drained or under pressure"));
@@ -431,8 +441,8 @@ fn admit(base: &Path, spec: &Launch, existing: Option<&str>) -> Result<()> {
     Ok(())
 }
 fn create(base: &Path, spec: Launch, source: Option<&Path>) -> Result<Pilot> {
-    if source.is_some() && spec.network == "internet" {
-        return Err(err("internet requires a fresh Ubuntu disk"));
+    if source.is_some() && matches!(spec.network.as_str(), "internet" | "project") {
+        return Err(err("network requires a fresh Ubuntu disk"));
     }
     admit(base, &spec, None)?;
     if inventory(base)?
@@ -543,8 +553,8 @@ fn snapshot(cell: &Pilot, name: &str) -> Result<Value> {
         return Err(err("use a valid snapshot name and stopped Cell"));
     }
     let spec = &cell.record().spec;
-    if spec.network == "internet" {
-        return Err(err("internet snapshots are not supported"));
+    if matches!(spec.network.as_str(), "internet" | "project") {
+        return Err(err("network snapshots are not supported"));
     }
     let (available, accepting) = capacity(&cell.base, None, pool()?)?;
     if !accepting || available.scratch_gib < spec.resources.scratch_gib {
@@ -691,6 +701,9 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
         .mode(0o600)
         .open(base.join("lock"))?;
     guard.try_lock().map_err(|_| err("host busy"))?;
+    if let ["project-close", key] = args {
+        return connections::close(key);
+    }
     let health = sweep(base);
     let healthy = health.is_ok();
     if !matches!(
@@ -700,6 +713,7 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
         health?;
     }
     match args {
+        ["project-open", key, policy] => connections::open(base, key, policy),
         ["reconcile"] => Ok(json!({"ok":true})),
         ["drain"] => {
             File::create(base.join("drain"))?;
@@ -720,6 +734,9 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
                 "accepting":accepting && healthy,"runtime":"firecracker",
                 "supports":["microvm"],"draining":base.join("drain").try_exists()?
             });
+            if let Ok((host, _)) = connections::enabled(base) {
+                view["project_host"] = json!(host);
+            }
             view["cells"] = json!(inventory(base)?.len());
             #[cfg(target_arch = "aarch64")]
             if let Some(hardware) = arm_pool::hardware(hostname.trim()) {
@@ -811,6 +828,7 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
                     cell.boot()
                 }
                 ("stop", []) => {
+                    let _ = connections::withdraw(id);
                     cell.stop()?;
                     if matches!(cell.record().spec.network.as_str(), "internet" | "packages") {
                         // The VMM has exited. Invalidate the monitor even if

@@ -317,10 +317,19 @@ fn proxy() -> Result<()> {
     }
     Ok(())
 }
+#[path = "guest/project.rs"]
+mod project;
+
 pub fn run() -> Result<()> {
-    if std::env::args().nth(1).as_deref() == Some("packages") {
-        thread::spawn(proxy);
-        thread::spawn(dns);
+    match std::env::args().nth(1).as_deref() {
+        Some("packages") => {
+            thread::spawn(proxy);
+            thread::spawn(dns);
+        }
+        Some("project") => {
+            project::run()?;
+        }
+        _ => {}
     }
     let listener = VsockListener::bind_with_cid_port(u32::MAX, 8000)?;
     let mut session = None;

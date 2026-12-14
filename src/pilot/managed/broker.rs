@@ -284,7 +284,11 @@ fn serve(listener: UnixListener, window: Arc<Window>, connections: Arc<Connectio
                         thread::sleep(Duration::from_millis(10));
                         continue;
                     };
+                    let Ok(budget) = crate::project::Slot::shared(2) else {
+                        continue;
+                    };
                     let _ = thread::Builder::new().spawn(move || {
+                        let _budget = budget;
                         let _slot = slot;
                         let _ = relay(
                             peer,

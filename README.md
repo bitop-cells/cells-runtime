@@ -147,3 +147,42 @@ It binds the guest listeners inside the source TAP namespace. The host
 relay accepts one pinned peer and returns only a fixed diagnostic marker
 after a fresh check at each end. The operator supplies test project and
 task identifiers. This does not create a controller service registry.
+
+## Same-worker project networking
+
+The project profile requires AMD64 Ubuntu, a fresh disk and the project-capable
+guest bundle. Keep the profile disabled during installation. A worker
+advertises project capacity only when the supervisor's private managed store
+contains a regular, single-link, mode 0600 file named `project.enabled` owned
+by the store owner. It contains only the authenticated worker alias with an
+optional trailing newline. Install it only after verifying the signed
+supervisor, boot image and controller. Its removal or replacement withdraws
+active grants. No shared filesystem, TAP device, external resolver or
+host TCP port is involved. The guest's extra documentation address on
+loopback is for glibc address-family detection.
+
+Only the trusted controller supplies a policy through the existing pinned
+worker connection. The worker checks the marker, host, generation, VM socket,
+network, running state and expiry of each attachment. It serves a guest's
+private DNS questions and directed TCP requests through vsock port 9001.
+A permitted destination accepts a host request on vsock port 8001 and
+connects to its own loopback service. **A service listening only on localhost
+is reachable through an approved rule.** Keep application authentication
+enabled. No traffic is inspected for protocol or credentials.
+
+One policy covers the group for up to 300 seconds. The worker closes all
+paths on withdrawal, a member stop, deletion, generation change, lease
+expiry or supervisor exit. A disconnected controller cannot extend a
+grant. The monitor tracks the worker approval, VM sockets and local records.
+A controller outage alone does not cut an existing session short. After a
+worker restart request a new grant after reconciling the previous one.
+A stream closes after 45 seconds idle, 32 MiB sent or 128 MiB received.
+At most ten streams per source share sixteen worker thread slots with
+other relay traffic. DNS and listener discovery have four separate slots.
+
+Run `python3 -B tests/project_app.py` with PostgreSQL 17 on PATH for the
+offline web, API and database check. This uses the real worker stream handler
+with simulated vsock endpoints. Linux additionally needs unprivileged network
+namespaces and iproute2. Before rolling back remove the marker, delete project
+Cells and confirm their disks and unit files are gone. An older supervisor
+cannot load a project record.
