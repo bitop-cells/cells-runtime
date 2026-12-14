@@ -105,3 +105,14 @@ store. Cost includes 256 MiB per running guest. Optional hardware readings
 in inspect describe online CPUs, Linux usable memory and the primary NVMe
 device on Spark. Only the managed pool and current availability determine
 placement. Missing hardware telemetry does not change admission.
+
+### Private service diagnostic
+
+The [service probe](examples/service_probe.rs) is a separate Linux AMD64
+example. Build it with `cargo build --frozen --release --example service_probe`.
+It has no worker startup hook. The operator fixture in cells-docs stages a
+single directed pair of disposable private Cells with a 120-second grant.
+It binds the guest listeners inside the source TAP namespace. The host
+relay accepts one pinned peer and returns only a fixed diagnostic marker
+after a fresh check at each end. The operator supplies test project and
+task identifiers. This does not create a controller service registry.
