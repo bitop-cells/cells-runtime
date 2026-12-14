@@ -39,6 +39,8 @@ const OWNED: [&str; 9] = [
 pub(super) struct Record {
     id: String,
     spec: Launch,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    internet_grant: Option<String>,
     expires_at: u64,
     generation: u64,
 }
@@ -65,7 +67,7 @@ impl Record {
     pub(super) fn configure(&self, assets: &Path, config: &mut Value) {
         let r = self.spec.resources;
         config["vsock"] = json!({"guest_cid":3,"uds_path":"vsock"});
-        if self.spec.network == "packages" {
+        if matches!(self.spec.network.as_str(), "packages" | "internet") {
             let old = config["boot-source"]["boot_args"].as_str().unwrap();
             config["boot-source"]["boot_args"] = json!(format!("{old} cells.packages=1"));
         }
@@ -226,6 +228,7 @@ impl Pilot {
         if self.deleting() || !self.absent()? {
             return Err(err("not stopped"));
         }
+        broker::check_policy(self)?;
         let r = self.record.as_mut().unwrap();
         r.generation += 1;
         persist(&dir, r)?;
@@ -239,7 +242,7 @@ impl Pilot {
             }
         }
         self.start()?;
-        if let Err(e) = broker::ensure(self) {
+        if let Err(e) = broker::ensure(self, true) {
             self.force_stop()?;
             return Err(e);
         }
@@ -298,7 +301,7 @@ fn sweep(base: &Path) -> Result<()> {
                 if cell.deleting() || cell.record().expires_at <= now()? {
                     cell.begin_delete()?;
                 } else {
-                    broker::ensure(&cell)?;
+                    broker::ensure(&cell, false)?;
                 }
             }
             Ok(())
@@ -428,6 +431,9 @@ fn admit(base: &Path, spec: &Launch, existing: Option<&str>) -> Result<()> {
     Ok(())
 }
 fn create(base: &Path, spec: Launch, source: Option<&Path>) -> Result<Pilot> {
+    if source.is_some() && spec.network == "internet" {
+        return Err(err("internet requires a fresh Ubuntu disk"));
+    }
     admit(base, &spec, None)?;
     if inventory(base)?
         .iter()
@@ -438,6 +444,7 @@ fn create(base: &Path, spec: Launch, source: Option<&Path>) -> Result<Pilot> {
     let id = format!("c-{}", nonce()?);
     let expires_at = now()? + u64::from(spec.lease_seconds);
     let rec = Record {
+        internet_grant: broker::grant(base, &spec, expires_at)?,
         id: id.clone(),
         spec,
         expires_at,
@@ -536,6 +543,9 @@ fn snapshot(cell: &Pilot, name: &str) -> Result<Value> {
         return Err(err("use a valid snapshot name and stopped Cell"));
     }
     let spec = &cell.record().spec;
+    if spec.network == "internet" {
+        return Err(err("internet snapshots are not supported"));
+    }
     let (available, accepting) = capacity(&cell.base, None, pool()?)?;
     if !accepting || available.scratch_gib < spec.resources.scratch_gib {
         return Err(err("snapshot not admitted"));
@@ -802,6 +812,14 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
                 }
                 ("stop", []) => {
                     cell.stop()?;
+                    if matches!(cell.record().spec.network.as_str(), "internet" | "packages") {
+                        // The VMM has exited. Invalidate the monitor even if
+                        // Firecracker left its side of the socket on disk.
+                        match fs::remove_file(cell.dir().join("vsock_9000")) {
+                            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                            _ => (),
+                        }
+                    }
                     cell.observed()
                 }
                 ("exec", [code]) => cell.exec(code),

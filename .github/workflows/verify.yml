@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
           repository: bitop-cells/cells-core
-          ref: fbe4081f460fa779449c2cf8c0c0601d1cb17b1b
+          ref: c23932432622a23ef96ff2728b16d7563823c66d
           token: ${{ secrets.CELLS_READ_TOKEN }}
           path: cells-core
           persist-credentials: false

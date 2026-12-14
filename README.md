@@ -10,8 +10,39 @@ separately with static CRT, not inside the main agent build. managed/bundle.sh
 packages it with static BusyBox, matching Ubuntu guest vsock modules and the
 distribution Mozilla roots (not local certificates). Requires ca-certificates,
 zstd and Python 3. Verify the signed initrd hash before installation. The
-host uses a per-VM Unix socket; only --network packages gets a CONNECT/DNS
-broker. For transfer, terminal and image limits see [development](https://github.com/bitop-cells/cells-docs/blob/main/DEVELOPMENT.md).
+host uses a per-VM Unix socket. The packages and internet profiles use a
+CONNECT/DNS broker. For transfer, terminal and image limits see [development](https://github.com/bitop-cells/cells-docs/blob/main/DEVELOPMENT.md).
+
+## Trusted compute internet profile
+
+The controller approves the runner. A second, independent worker policy
+is required for each internet launch. Use a new Ubuntu disk on AMD64.
+The guest uses its existing loopback proxy and resolver over vsock.
+No TAP, bridge or inbound address is created. The packages profile keeps
+its registry allowlist. It does not inherit this approval.
+
+Install a regular file named `internet.json` in the private managed store.
+It must have the store owner's UID, mode 0600 and a single link. Supply
+`expires_at` as a Unix second covering the full lease and `blocked` as an
+array of 1–128 public IPv4 addresses or canonical CIDR ranges. Include the
+public ingress, NAT addresses and infrastructure networks. Review changes
+in routing or public address ownership before enabling more launches.
+The broker also excludes special addresses and locally connected networks.
+It checks all IPv4 answers and connects to a checked address on port 443.
+It cannot check the TLS server name, application protocol or payload.
+Treat the guest as capable of sending data to public services. Keep
+management authentication independent of the source IP.
+
+Each Cell shares five slots between DNS and connections, with eight slots
+across the worker. Each tunnel carries at most 4 MiB outbound and 128 MiB
+inbound. The socket I/O timeout is 30 seconds. A busy broker refuses work.
+Stop or delete the Cell to close its access. For host-wide withdrawal,
+remove the policy file. The monitor closes open connections and rejects
+new ones. Replacing or touching the file changes its pin, even with the
+same content. Drain internet Cells before rotating it. They cannot restart
+on a replacement grant. Revoke the runner in the controller separately.
+Before rolling back any component, verify all internet Cells are deleted
+and remove the controller opt-in. Older workers cannot load these records.
 
 ## Original standalone mode
 
