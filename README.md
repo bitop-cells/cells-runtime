@@ -13,6 +13,27 @@ zstd and Python 3. Verify the signed initrd hash before installation. The
 host uses a per-VM Unix socket. The packages and internet profiles use a
 CONNECT/DNS broker. For transfer, terminal and image limits see [development](https://github.com/bitop-cells/cells-docs/blob/main/DEVELOPMENT.md).
 
+## Guest terminals under test
+
+The guest supports one PTY shared by the existing operator interface and
+an experimental sequenced agent protocol. An open PTY cannot be taken
+over. The worker requires a generation and checks the lease again on
+return. The helper accepts requests over the existing guest socket only.
+
+Terminal cleanup uses Linux `TIOCGPTPEER`, `pidfd_open`, `pidfd_send_signal`
+and a readable `/proc`. Test these in the intended kernel before replacing
+an initrd. The helper opens both descriptors with close-on-exec. After
+120 seconds without a valid exchange it closes the shell and signals
+verified jobs in its session. A job that creates its own session can
+outlive the terminal. Deleting the Cell remains the cleanup boundary.
+
+Agent reads retain one chunk of up to 16 KiB. The next byte offset
+acknowledges it. An uncertain input write closes the PTY. A lost reply
+after a complete input write can be reconciled by reading the applied
+sequence. A completed session no longer holds any PTY descriptor. Its
+final read is available until idle expiry or a new open. The operator
+interface keeps its original open, I/O and close responses.
+
 ## Trusted compute internet profile
 
 The controller approves the runner. A second, independent worker policy

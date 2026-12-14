@@ -1,15 +1,16 @@
 //! Static, in-guest helper. No host paths, credentials, TCP shell or VM authority.
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
-use nix::{
-    fcntl::{FcntlArg, OFlag, fcntl},
-    pty::{Winsize, openpty},
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
+use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
+    termios::{Winsize, tcsetwinsize},
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Seek, SeekFrom, Write},
-    os::unix::fs::OpenOptionsExt,
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
+    os::{fd::AsFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -19,6 +20,7 @@ use vsock::{VsockListener, VsockStream};
 type Result<T> = io::Result<T>;
 const MAX: u64 = 8 * 1024 * 1024;
 const BLOCK: usize = 49152;
+const TTY_IDLE: Duration = Duration::from_secs(120);
 fn invalid() -> io::Error {
     io::Error::other("invalid guest request")
 }
@@ -58,34 +60,75 @@ fn digest(p: &Path) -> Result<String> {
     }
     Ok(format!("{:x}", sha.finalize()))
 }
+fn terminal_size(rows: &str, cols: &str) -> Result<Winsize> {
+    Ok(Winsize {
+        ws_row: number(rows)?.clamp(2, 200) as u16,
+        ws_col: number(cols)?.clamp(10, 400) as u16,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    })
+}
+#[path = "guest/job_control.rs"]
+mod job_control;
+#[path = "guest/terminal.rs"]
+mod terminal;
+
 struct Session {
     key: String,
-    child: Child,
-    master: File,
+    // None denotes the original operator protocol.
+    agent: Option<terminal::Agent>,
+    // A lost close or EOF reply needs only the final read state, never a live PTY.
+    pty: Option<Pty>,
+    pending: Vec<u8>,
     last: Instant,
 }
-impl Drop for Session {
+struct Pty {
+    child: Option<Child>,
+    master: File,
+}
+impl Drop for Pty {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(child) = &mut self.child {
+            job_control::finish(child);
+        }
     }
 }
 impl Session {
-    fn start(key: &str, rows: &str, cols: &str) -> Result<Self> {
+    fn new(key: &str, master: File) -> Self {
+        Self {
+            key: key.into(),
+            agent: None,
+            pty: Some(Pty {
+                child: None,
+                master,
+            }),
+            pending: Vec::new(),
+            last: Instant::now(),
+        }
+    }
+
+    fn allocate(key: &str, rows: &str, cols: &str) -> Result<(Self, File)> {
         if key.len() != 32 || !key.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err(invalid());
         }
-        let size = Winsize {
-            ws_row: number(rows)?.clamp(2, 200) as u16,
-            ws_col: number(cols)?.clamp(10, 400) as u16,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        let pt = openpty(Some(&size), None)?;
-        let master = File::from(pt.master);
+        let size = terminal_size(rows, cols)?;
+        // Atomic close-on-exec for BOTH descriptors. A shell forked in
+        // parallel must never hold another terminal's slave open.
+        use rustix::pty::{self, OpenptFlags};
+        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+        let master = File::from(pty::openpt(flags)?);
+        pty::grantpt(&master)?;
+        pty::unlockpt(&master)?;
+        let slave = File::from(pty::ioctl_tiocgptpeer(&master, flags)?);
+        tcsetwinsize(&master, size)?;
         fcntl(&master, FcntlArg::F_SETFL(OFlag::O_NONBLOCK))?;
-        fcntl(&master, FcntlArg::F_SETFD(nix::fcntl::FdFlag::FD_CLOEXEC))?;
-        let slave = File::from(pt.slave);
+        Ok((Self::new(key, master), slave))
+    }
+
+    fn start(key: &str, rows: &str, cols: &str) -> Result<Self> {
+        let (mut session, slave) = Self::allocate(key, rows, cols)?;
+        let pty = session.pty.as_mut().ok_or_else(invalid)?;
+        job_control::supported()?;
         let mut cmd = Command::new("/bin/setsid");
         cmd.arg("-c")
             .env("TERM", "xterm-256color")
@@ -107,21 +150,50 @@ impl Session {
             .stdout(Stdio::from(slave.try_clone()?))
             .stderr(Stdio::from(slave))
             .spawn()?;
-        Ok(Self {
-            key: key.into(),
-            child,
-            master,
-            last: Instant::now(),
-        })
+        pty.child = Some(child);
+        session.last = Instant::now();
+        Ok(session)
+    }
+
+    fn deadline(&self) -> Instant {
+        self.last + TTY_IDLE
+    }
+}
+fn reap_idle(session: &mut Option<Session>) {
+    if session
+        .as_ref()
+        .is_some_and(|s| Instant::now() >= s.deadline())
+    {
+        *session = None;
+    }
+}
+fn wait_for_request(listener: &impl AsFd, session: &mut Option<Session>) -> Result<bool> {
+    loop {
+        // With no PTY we can block indefinitely. A retry always uses the original
+        // deadline, including when a signal interrupts the wait.
+        let timeout = session
+            .as_ref()
+            .map(|s| Timespec::try_from(s.deadline().saturating_duration_since(Instant::now())))
+            .transpose()
+            .map_err(|_| invalid())?;
+        let mut fds = [PollFd::new(listener, PollFlags::IN)];
+        let result = poll(&mut fds, timeout.as_ref());
+        reap_idle(session);
+        if matches!(result, Err(rustix::io::Errno::INTR)) && session.is_some() {
+            continue;
+        }
+        return match result {
+            Ok(0) | Err(rustix::io::Errno::INTR) => Ok(false),
+            // Reject error/hangup flags even if the descriptor also reads ready.
+            Ok(_) if fds[0].revents() == PollFlags::IN => Ok(true),
+            Ok(_) => Err(io::Error::other("guest listener unavailable")),
+            Err(e) => Err(e.into()),
+        };
     }
 }
 fn request(args: &[&str], session: &mut Option<Session>) -> Result<Value> {
-    if session
-        .as_ref()
-        .is_some_and(|s| s.last.elapsed() > Duration::from_secs(120))
-    {
-        *session = None
-    }
+    // Reading the request may itself have crossed the deadline.
+    reap_idle(session);
     match args {
         ["put", name, offset, total, hash, chunk] => {
             let dest = path(name)?;
@@ -170,73 +242,219 @@ fn request(args: &[&str], session: &mut Option<Session>) -> Result<Value> {
             let hash = if offset == 0 { Some(digest(&p)?) } else { None };
             Ok(json!({"size":size,"data":B64.encode(bytes),"sha256":hash}))
         }
-        ["tty", "open", key, rows, cols] if session.is_none() => {
-            *session = Some(Session::start(key, rows, cols)?);
-            Ok(json!({"open":true}))
-        }
-        ["tty", "io", key, chunk] => {
-            let s = session
-                .as_mut()
-                .filter(|s| s.key == *key)
-                .ok_or_else(invalid)?;
-            let bytes = decode(chunk)?;
-            if !bytes.is_empty() {
-                s.master.write_all(&bytes)?;
-            }
-            s.last = Instant::now();
-            let mut out = [0; 16384];
-            let mut done = false;
-            let count = loop {
-                match s.master.read(&mut out) {
-                    Ok(n) => {
-                        done = n == 0;
-                        break n;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        if s.last.elapsed() > Duration::from_millis(65) {
-                            break 0;
-                        }
-                        thread::sleep(Duration::from_millis(8));
-                    }
-                    Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => {
-                        done = true;
-                        break 0;
-                    }
-                    Err(e) => return Err(e),
-                }
-            };
-            if done {
-                *session = None
-            }
-            Ok(json!({"data":B64.encode(&out[..count]),"done":done}))
-        }
-        ["tty", "close", key] if session.as_ref().is_some_and(|s| s.key == *key) => {
-            *session = None;
-            Ok(json!({"done":true}))
-        }
+        ["tty", ..] => terminal::request(args, session, Session::start),
         _ => Err(invalid()),
     }
 }
-fn exchange(mut peer: VsockStream, session: &mut Option<Session>) -> Result<()> {
-    peer.set_read_timeout(Some(Duration::from_secs(3)))?;
-    peer.set_write_timeout(Some(Duration::from_secs(3)))?;
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_REQUEST_SIZE: usize = 98304;
+
+fn timed_out(msg: &'static str) -> io::Error {
+    io::Error::new(ErrorKind::TimedOut, msg)
+}
+
+fn set_nonblocking(fd: &impl AsFd) -> Result<()> {
+    let flags = fcntl(fd, FcntlArg::F_GETFL)?;
+    fcntl(
+        fd,
+        FcntlArg::F_SETFL(OFlag::from_bits_retain(flags) | OFlag::O_NONBLOCK),
+    )?;
+    Ok(())
+}
+
+fn wait_ready(
+    fd: &impl AsFd,
+    events: PollFlags,
+    deadline: Instant,
+    msg: &'static str,
+) -> Result<()> {
+    loop {
+        let Some(remaining) = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+        else {
+            return Err(timed_out(msg));
+        };
+        let timeout = Timespec::try_from(remaining).map_err(|_| invalid())?;
+        let mut fds = [PollFd::new(fd, events)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
+            Ok(_) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn read_exact_until(
+    peer: &mut (impl Read + AsFd),
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<()> {
+    let mut read = 0;
+    while read < buf.len() {
+        if Instant::now() >= deadline {
+            return Err(timed_out("guest request timed out"));
+        }
+        match peer.read(&mut buf[read..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                ));
+            }
+            Ok(n) => read += n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                wait_ready(&*peer, PollFlags::IN, deadline, "guest request timed out")?;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_frame(peer: &mut (impl Read + AsFd), deadline: Instant) -> Result<Vec<u8>> {
     let mut size = [0; 4];
-    peer.read_exact(&mut size)?;
+    read_exact_until(peer, &mut size, deadline)?;
     let size = u32::from_be_bytes(size) as usize;
-    if size > 98304 {
+    if size > MAX_REQUEST_SIZE {
         return Err(invalid());
     }
     let mut body = vec![0; size];
-    peer.read_exact(&mut body)?;
-    let args: Vec<String> = serde_json::from_slice(&body)?;
-    let result = request(
-        &args.iter().map(String::as_str).collect::<Vec<_>>(),
-        session,
-    )
-    .unwrap_or_else(|_| json!({"error":"guest rejected request"}));
-    let data = serde_json::to_vec(&result)?;
+    read_exact_until(peer, &mut body, deadline)?;
+    Ok(body)
+}
+
+struct DeadlineWriter<W> {
+    inner: W,
+    budget: Duration,
+    deadline: Option<Instant>,
+}
+
+impl<W> DeadlineWriter<W> {
+    fn new(inner: W, budget: Duration) -> Self {
+        Self {
+            inner,
+            budget,
+            deadline: None,
+        }
+    }
+
+    fn deadline(&mut self) -> Instant {
+        *self
+            .deadline
+            .get_or_insert_with(|| Instant::now() + self.budget)
+    }
+}
+
+impl<W: Write + AsFd> Write for DeadlineWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let deadline = self.deadline();
+        loop {
+            if Instant::now() >= deadline {
+                return Err(timed_out("guest reply timed out"));
+            }
+            match self.inner.write(buf) {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    wait_ready(
+                        &self.inner,
+                        PollFlags::OUT,
+                        deadline,
+                        "guest reply timed out",
+                    )?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        let deadline = self.deadline();
+        loop {
+            if Instant::now() >= deadline {
+                return Err(timed_out("guest reply timed out"));
+            }
+            match self.inner.flush() {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    wait_ready(
+                        &self.inner,
+                        PollFlags::OUT,
+                        deadline,
+                        "guest reply timed out",
+                    )?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+fn exchange_with(
+    mut peer: impl Read + Write + AsFd,
+    session: &mut Option<Session>,
+    read_timeout: Duration,
+    write_timeout: Duration,
+) -> Result<()> {
+    set_nonblocking(&peer)?;
+    let now = Instant::now();
+    let read_deadline = session.as_ref().map_or(now + read_timeout, |s| {
+        (now + read_timeout).min(s.deadline())
+    });
+    let body = match read_frame(&mut peer, read_deadline) {
+        Ok(body) => body,
+        Err(e) => {
+            reap_idle(session);
+            return Err(e);
+        }
+    };
+    let args: Vec<String> = match serde_json::from_slice(&body) {
+        Ok(args) => args,
+        Err(e) => {
+            reap_idle(session);
+            return Err(e.into());
+        }
+    };
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let mut writer = DeadlineWriter::new(peer, write_timeout);
+    let result = reply(&mut writer, &args, session);
+    reap_idle(session);
+    result
+}
+
+fn exchange(peer: VsockStream, session: &mut Option<Session>) -> Result<()> {
+    exchange_with(peer, session, EXCHANGE_TIMEOUT, EXCHANGE_TIMEOUT)
+}
+
+#[cfg(test)]
+#[path = "guest/exchange_tests.rs"]
+mod exchange_tests;
+fn reply(peer: &mut impl Write, args: &[&str], session: &mut Option<Session>) -> Result<()> {
+    let Ok(result) = request(args, session) else {
+        return write_frame(peer, &json!({"error":"guest rejected request"}));
+    };
+    reply_ok(peer, args, session, &result)
+}
+fn write_frame(peer: &mut impl Write, result: &Value) -> Result<()> {
+    let data = serde_json::to_vec(result)?;
     peer.write_all(&(data.len() as u32).to_be_bytes())?;
     peer.write_all(&data)
+}
+fn reply_ok(
+    peer: &mut impl Write,
+    args: &[&str],
+    session: &mut Option<Session>,
+    result: &Value,
+) -> Result<()> {
+    let sent = write_frame(peer, result);
+    terminal::replied(args, session, sent.is_ok());
+    sent
 }
 fn resolve(q: &[u8]) -> Result<Vec<u8>> {
     if q.len() < 17 || q[2] & 0xf8 != 0 || q[4..6] != [0, 1] {
@@ -319,6 +537,9 @@ fn proxy() -> Result<()> {
 }
 #[path = "guest/project.rs"]
 mod project;
+#[cfg(test)]
+#[path = "guest/tty_tests.rs"]
+mod tty_tests;
 
 pub fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
@@ -332,11 +553,46 @@ pub fn run() -> Result<()> {
         _ => {}
     }
     let listener = VsockListener::bind_with_cid_port(u32::MAX, 8000)?;
+    configure_listener(&listener)?;
     let mut session = None;
     loop {
-        let (peer, addr) = listener.accept()?;
+        let Some((peer, addr)) = accept_once(&listener, &mut session, VsockListener::accept)?
+        else {
+            continue;
+        };
         if addr.cid() == 2 {
             let _ = exchange(peer, &mut session);
         }
     }
 }
+
+fn configure_listener(listener: &impl AsFd) -> Result<()> {
+    // Readiness can go stale before accept. Never block past a PTY deadline.
+    let flags = OFlag::from_bits_retain(fcntl(listener, FcntlArg::F_GETFL)?);
+    fcntl(listener, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+    Ok(())
+}
+
+fn accept_once<L: AsFd, T>(
+    listener: &L,
+    session: &mut Option<Session>,
+    accept: impl FnOnce(&L) -> Result<T>,
+) -> Result<Option<T>> {
+    if !wait_for_request(listener, session)? {
+        return Ok(None);
+    }
+    // Return to poll on transient errors so the original deadline still applies.
+    match accept(listener) {
+        Ok(pair) => Ok(Some(pair)),
+        Err(e) => match e.kind() {
+            ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::ConnectionAborted => {
+                Ok(None)
+            }
+            _ => Err(e),
+        },
+    }
+}
+
+#[cfg(test)]
+#[path = "guest/accept_tests.rs"]
+mod accept_tests;
