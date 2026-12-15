@@ -1,8 +1,10 @@
 //! One operator, one local store. All mutations and admission decisions serialize here.
 use super::*;
+#[cfg(any(target_arch = "aarch64", not(feature = "three-cpu")))]
+use cells_core::compute::POOL;
 use cells_core::{
     Resources,
-    compute::{Launch, POOL, label},
+    compute::{Launch, label},
 };
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -40,9 +42,13 @@ mod measurement;
 mod preview_channel;
 #[cfg(target_arch = "aarch64")]
 use arm_pool::pool;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(feature = "three-cpu")))]
 fn pool() -> Result<Resources> {
     Ok(POOL)
+}
+#[cfg(all(target_arch = "x86_64", feature = "three-cpu"))]
+fn pool() -> Result<Resources> {
+    crate::three_cpu::pool(None)
 }
 const OWNED: &[&str] = &[
     #[cfg(feature = "secrets")]

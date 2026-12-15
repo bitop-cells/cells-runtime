@@ -262,6 +262,10 @@ impl Pilot {
             "--unit",
             &self.unit(),
         ]);
+        #[cfg(feature = "three-cpu")]
+        if self.record.is_some() {
+            crate::three_cpu::pool(Some(&mut launch))?;
+        }
         let (cpu, ram, disk, seconds, private) = match &self.record {
             Some(r) => r.limits()?,
             None => (1, 768, 268435456u64, 900, false),

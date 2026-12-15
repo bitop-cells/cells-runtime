@@ -327,6 +327,31 @@ relay accepts one pinned peer and returns only a fixed diagnostic marker
 after a fresh check at each end. The operator supplies test project and
 task identifiers. This does not create a controller service registry.
 
+## Dedicated AMD64 pool in a disposable lab
+
+The usual managed AMD64 pool is two vCPUs. On a separate, empty worker
+the optional `three-cpu` feature supports a three-vCPU pool with the
+same 6 GiB memory and 48 GiB scratch ceilings. See the
+[worker instructions](https://github.com/bitop-cells/cells-agent#dedicated-three-cpu-worker).
+It applies to all managed VMs on that worker. It grants no network
+access, runner slots or additional per-VM resources.
+
+Inspection and admission read `cellsproject.slice` under the root of
+the cgroup v2 hierarchy. Before starting a managed VM the supervisor
+checks the limits again and selects that slice on the transient unit.
+The profile requires `cpu.max` of `300000 100000`, at least three
+effective CPUs, `memory.max` of `6442450944`, no swap and `pids.max`
+of 256. Missing or different limits prevent new placement. Use one
+supervisor, a dedicated store and a stable systemd configuration.
+Drain and remove all guests before changing either profile.
+
+`./check` covers the limit parser and admission arithmetic. To read
+actual kernel limits in a disposable Linux cgroup namespace, give
+that namespace the same limits, then run
+`cargo test --locked --features three-cpu --lib three_cpu -- --include-ignored`.
+The extra test reads the root of its own cgroup namespace. It never
+changes the slice or starts a VM.
+
 ## Project networking
 
 The project profile requires AMD64 Ubuntu, a fresh disk and the project-capable

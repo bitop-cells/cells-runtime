@@ -6,6 +6,7 @@ publish = false
 repository = "https://github.com/bitop-cells/cells-runtime"
 
 [features]
+three-cpu = []
 secrets = ["cells-core/secrets", "dep:zeroize", "rustix/time"]
 snapshots = ["volumes", "cells-core/snapshots"]
 volumes = ["cells-core/volumes", "rustix/fs"]

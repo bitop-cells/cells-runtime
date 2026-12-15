@@ -12,3 +12,9 @@ pub use pilot::{managed, run};
 
 #[cfg(unix)]
 pub mod project;
+
+#[cfg(any(
+    test,
+    all(target_os = "linux", target_arch = "x86_64", feature = "three-cpu")
+))]
+mod three_cpu;
