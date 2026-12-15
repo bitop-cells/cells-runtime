@@ -25,6 +25,12 @@ impl Pilot {
             return Err(err("this host requires network none"));
         }
         let (cpu, ram, disk, seconds, _) = record.limits()?;
+        #[cfg(feature = "volumes")]
+        if managed::volumes::before_boot(self)? {
+            // Only the isolated test launcher implements this distinct verb.
+            // An ordinary launcher must never silently omit a reserved drive.
+            return self.arm_request(&format!("start-volume {cpu} {ram} {disk} {seconds}"));
+        }
         self.arm_request(&format!("start {cpu} {ram} {disk} {seconds}"))
     }
 }

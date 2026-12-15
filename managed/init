@@ -62,14 +62,56 @@ if grep -qw 'cells.project=1' /proc/cmdline; then
     rm -f /work/root/etc/resolv.conf || fail
     echo 'nameserver 127.0.0.1' >/work/root/etc/resolv.conf || fail
 fi
+# The optional third drive is a separately retained filesystem. Never
+# create a filesystem here or use scratch as a fallback for a failed mount.
+volume=
+case " $(cat /proc/cmdline) " in
+    *" cells.volume=1 "*)
+        test "$mode" = isolated && test -b /dev/vdb && ! test -d /sys/class/net/eth0 || fail
+        for i in $(seq 1 50); do
+            test -b /dev/vdc && break
+            sleep 0.1
+        done
+        test -b /dev/vdc && ! test -L /work/root || fail
+        volume=/work/root/volume
+        test ! -L "$volume" || fail
+        if test -e "$volume"; then
+            test -d "$volume" && entries=$(ls -A "$volume") && test -z "$entries" || fail
+        else
+            mkdir -m 0700 "$volume" || fail
+        fi
+        mount -t ext4 -o rw,noatime,nosuid,nodev,noexec /dev/vdc "$volume" || fail
+        grep -q "^/dev/vdc $volume ext4 rw," /proc/mounts || fail
+        echo CELLS_VOLUME_READY
+        ;;
+    *) if test -b /dev/vdc; then fail; fi ;;
+esac
 /bin/cells-guest "$mode" </dev/null &
 helper=$!
 sleep 0.05
 kill -0 "$helper" || fail
 echo CELLS_READY
+unmounted=
 while read -r nonce payload; do
     if [ "$nonce" = halt ]; then
-        kill "$helper" 2>/dev/null
+        if test -n "$volume"; then
+            sync
+            grep -q "^/dev/vdc $volume ext4 " /proc/mounts || fail
+            if ! umount "$volume"; then
+                echo CELLS_VOLUME_BUSY
+                continue
+            fi
+            # Never run a command against a scratch directory in place
+            # of the removed disk. Only further halt requests are safe.
+            if grep -q '^/dev/vdc ' /proc/mounts; then fail; fi
+            rmdir "$volume" || fail
+            unmounted=1
+            volume=
+        fi
+        if test -n "$helper"; then
+            kill "$helper" 2>/dev/null
+            helper=
+        fi
         sync
         if test -b /dev/vdb; then
             for d in work sys proc dev/pts dev; do umount "/work/root/$d" 2>/dev/null; done
@@ -82,9 +124,14 @@ while read -r nonce payload; do
             echo CELLS_DISK_BUSY
             continue
         fi
+        if test -n "$unmounted"; then echo CELLS_VOLUME_UNMOUNTED; fi
         echo CELLS_HALTED
         reboot -f
         break
+    fi
+    if test -n "$unmounted"; then
+        printf 'BEGIN:%s\n\nEND:%s:125\n' "$nonce" "$nonce"
+        continue
     fi
     echo "BEGIN:$nonce"
     code=$(printf '%s' "$payload" | base64 -d)

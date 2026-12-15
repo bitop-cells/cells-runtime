@@ -231,6 +231,14 @@ impl Pilot {
                 .take(1024 * 1024)
                 .read_to_string(&mut boot)?;
             if boot.lines().any(|s| s == "CELLS_READY") {
+                #[cfg(feature = "volumes")]
+                if self.record.is_some()
+                    && (managed::volumes::attached(self)?
+                        != boot.lines().any(|s| s == "CELLS_VOLUME_READY"))
+                {
+                    self.force_stop()?;
+                    return Err(err("volume mount unconfirmed"));
+                }
                 return Ok(());
             }
             if self.absent()? || Instant::now() >= deadline {
@@ -379,6 +387,10 @@ impl Pilot {
         log.take(65536).read_to_string(&mut response)?;
         if !response.lines().any(|s| s == "CELLS_HALTED") {
             return Err(err("unclean exit; disk retained"));
+        }
+        #[cfg(feature = "volumes")]
+        if self.record.is_some() {
+            managed::volumes::halted(self, &response)?;
         }
         Ok(())
     }

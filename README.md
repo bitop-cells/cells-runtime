@@ -248,6 +248,30 @@ Ubuntu scratch disk twice, compares the results and checks them against
 an independent digest. It uses a disposable Firecracker test host.
 Standard workers keep their existing boot assets and image choices.
 
+### Persistent volume lab
+
+The [isolated Firecracker test](https://github.com/bitop-cells/cells-web#verify-a-persistent-volume)
+uses an opt-in `volumes` build and a test-only service that accepts a
+third drive. Standard worker services do not support volume launches.
+The test host preallocates a separate 64 MiB ext4 disk. Its private
+record binds the backing file identity, volume ID, host, runner, linked
+member and attachment revision. Even a detached disk occupies space.
+
+Only a stopped ARM64 Ubuntu Cell with a current lease and network
+`none` may attach a clean disk. Before boot the supervisor marks it
+unclean, checks the configuration and presents `/dev/vdc`. The guest
+mounts it at `/volume` with `nodev,nosuid,noexec`. Do not store secrets
+or assume those flags isolate processes within the guest.
+
+Release open files and working directories before stopping. If scratch
+remains busy after the volume unmounts, the guest accepts only further
+halt requests. A clean disk requires both unmount confirmation and
+verified VM exit. An interrupted VM leaves the disk quarantined even
+after scratch deletion. Do not edit the state file to clear this flag.
+The disposable test removes its own disk only after checking the final
+state, absence of live guests and empty allocation inventory. There is
+no production recovery or migration procedure for this experiment.
+
 ### Private service diagnostic
 
 The [service probe](examples/service_probe.rs) is a separate Linux AMD64

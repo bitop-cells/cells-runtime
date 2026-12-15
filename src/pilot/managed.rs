@@ -22,6 +22,10 @@ mod connections;
 mod insights;
 #[cfg(feature = "lifecycle")]
 mod lifecycle;
+#[cfg(feature = "volumes")]
+pub(super) mod volumes;
+#[cfg(feature = "volumes")]
+pub use volumes::provision_volume;
 #[cfg(feature = "insights")]
 mod measurement;
 #[cfg(any(feature = "previews", feature = "member"))]
@@ -174,6 +178,8 @@ impl Pilot {
         if target.try_exists()? {
             return Err(err("pending cleanup"));
         }
+        #[cfg(feature = "volumes")]
+        volumes::release(self)?;
         fs::rename(&dir, &target)?;
         File::open(&self.base)?.sync_all()?;
         cleanup(&target)?;
@@ -313,9 +319,12 @@ impl Pilot {
             return Err(err("not stopped"));
         }
         broker::check_policy(self)?;
+        #[cfg(feature = "volumes")]
+        volumes::check_boot(self)?;
         check()?;
         let r = self.record.as_mut().unwrap();
         r.generation += 1;
+        #[cfg(not(feature = "volumes"))]
         persist(&dir, r)?;
         for name in ["vsock", "vsock_9000", "vsock_9001"] {
             let sock = dir.join(name);
@@ -326,7 +335,18 @@ impl Pilot {
                 fs::remove_file(sock)?;
             }
         }
-        self.start_if(check)?;
+        self.start_if(|| {
+            check()?;
+            // In a volume-enabled build, preflight the canonical VM
+            // configuration, sockets and boot assets before publication.
+            #[cfg(feature = "volumes")]
+            {
+                self.record().limits()?;
+                persist(&dir, self.record())?;
+                check()?;
+            }
+            Ok(())
+        })?;
         if let Err(e) = broker::ensure(self, true) {
             self.force_stop()?;
             return Err(e);
@@ -431,6 +451,8 @@ fn capacity(base: &Path, skip: Option<&str>, pool: Resources) -> Result<(Resourc
     #[cfg(target_arch = "aarch64")]
     let mut existing_blocks = 0;
     let mut free = pool;
+    #[cfg(feature = "volumes")]
+    volumes::reserve(base, &mut free)?;
     let mut present = true;
     for cell in inventory(base)? {
         let mut cost = cell.record().spec.cost();
@@ -627,6 +649,10 @@ fn copy_disk(src: &Path, dst: &Path) -> Result<()> {
     File::open(dst)?.sync_all()
 }
 fn snapshot(cell: &Pilot, name: &str) -> Result<Value> {
+    #[cfg(feature = "volumes")]
+    if volumes::attached(cell)? {
+        return Err(err("detach the volume before taking a snapshot"));
+    }
     if !label(name) || !cell.absent()? || cell.deleting() {
         return Err(err("use a valid snapshot name and stopped Cell"));
     }
@@ -779,6 +805,17 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
         .mode(0o600)
         .open(base.join("lock"))?;
     guard.try_lock().map_err(|_| err("host busy"))?;
+    #[cfg(not(feature = "volumes"))]
+    match base.join("volume").symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        _ => return Err(err("store requires volume support")),
+    }
+    if args.first().is_some_and(|verb| verb.starts_with("volume-")) {
+        #[cfg(feature = "volumes")]
+        return volumes::dispatch(base, args);
+        #[cfg(not(feature = "volumes"))]
+        return Err(err("volumes not enabled"));
+    }
     if let ["project-close", key] = args {
         return connections::close(key);
     }
