@@ -5,6 +5,9 @@ edition = "2024"
 publish = false
 repository = "https://github.com/bitop-cells/cells-runtime"
 
+[features]
+previews = ["rustix/time"]
+
 [dependencies]
 cells-core = { path = "../cells-core" }
 serde = { version = "1", features = ["derive"] }

@@ -18,6 +18,8 @@ const GIB: u64 = 1 << 30;
 mod arm_pool;
 mod broker;
 mod connections;
+#[cfg(feature = "previews")]
+mod preview_channel;
 #[cfg(target_arch = "aarch64")]
 use arm_pool::pool;
 #[cfg(target_arch = "x86_64")]
@@ -192,11 +194,18 @@ impl Pilot {
         Ok(view)
     }
     fn guest(&self, op: &str, rest: &[&str]) -> Result<Value> {
-        use std::os::unix::net::UnixStream;
-        let mut peer = UnixStream::connect(self.dir().join("vsock"))?;
-        let timeout = Some(Duration::from_secs(5));
-        peer.set_read_timeout(timeout)?;
-        peer.set_write_timeout(timeout)?;
+        let peer = std::os::unix::net::UnixStream::connect(self.dir().join("vsock"))?;
+        peer.set_read_timeout(Some(Duration::from_secs(5)))?;
+        peer.set_write_timeout(Some(Duration::from_secs(5)))?;
+        self.exchange_guest(peer, op, rest)
+    }
+
+    fn exchange_guest(
+        &self,
+        mut peer: impl Read + Write,
+        op: &str,
+        rest: &[&str],
+    ) -> Result<Value> {
         peer.write_all(b"CONNECT 8000\n")?;
         let mut ack = vec![];
         for _ in 0..32 {
@@ -230,6 +239,44 @@ impl Pilot {
         reply["id"] = json!(self.id);
         Ok(reply)
     }
+    #[cfg(feature = "previews")]
+    fn app_preview(&self, port: &str, expires: u64) -> Result<Value> {
+        let remaining = || {
+            let current = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| err("clock unavailable"))?;
+            Duration::from_secs(expires)
+                .checked_sub(current)
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| err("preview expired"))
+        };
+        let until = Instant::now() + remaining()?.min(Duration::from_secs(4));
+        let exchange = |op, rest: &[&str]| {
+            let peer = preview_channel::Channel::connect(&self.dir().join("vsock"), until)?;
+            self.exchange_guest(peer, op, rest)
+        };
+        // Start the guest deadline from an earlier sample of *its* boot
+        // clock, never the time the GET command eventually arrives.
+        let stamp = exchange("app-preview-clock", &[])?;
+        let ms = stamp["uptime_ms"]
+            .as_u64()
+            .ok_or_else(|| err("preview clock unavailable"))?;
+        let left = remaining()?
+            .min(until.saturating_duration_since(Instant::now()))
+            .min(Duration::from_secs(2))
+            .as_millis() as u64;
+        let deadline = ms
+            .checked_add(left)
+            .filter(|_| left > 0)
+            .ok_or_else(|| err("preview expired"))?;
+        let reply = exchange("app-preview", &[port, &deadline.to_string()])?;
+        remaining()?;
+        if Instant::now() >= until {
+            return Err(err("preview timed out"));
+        }
+        Ok(reply)
+    }
+
     fn boot(&mut self) -> Result<Value> {
         let dir = self.dir();
         if self.deleting() || !self.absent()? {
@@ -847,6 +894,28 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
                 ("exec", [code]) => cell.exec(code),
                 (op @ ("put" | "get" | "tty"), rest) if generation.is_some() => {
                     cell.guest(op, rest)
+                }
+                #[cfg(feature = "previews")]
+                ("app-preview", [port, expires])
+                    if cell.record().spec.network == "none"
+                        && cell.record().spec.image == "ubuntu:24.04"
+                        && cell.record().generation > 0
+                        && generation
+                            .is_some_and(|g| g == cell.record().generation.to_string())
+                        && port
+                            .parse::<u16>()
+                            .is_ok_and(|n| n >= 1024 && n != 3128 && n.to_string() == *port) =>
+                {
+                    let deadline = expires.parse::<u64>().map_err(|_| err("invalid preview"))?;
+                    let current = now()?;
+                    if deadline.to_string() != *expires
+                        || deadline <= current
+                        || deadline > cell.record().expires_at
+                        || deadline > current.saturating_add(65)
+                    {
+                        return Err(err("invalid preview expiry"));
+                    }
+                    cell.app_preview(port, deadline)
                 }
                 ("fetch", [port]) => cell.fetch(port),
                 ("snapshot", [name]) => snapshot(&cell, name),

@@ -94,6 +94,9 @@ fn terminal_size(rows: &str, cols: &str) -> Result<Winsize> {
         ws_ypixel: 0,
     })
 }
+#[cfg(feature = "previews")]
+#[path = "guest/app_preview.rs"]
+mod app_preview;
 #[path = "guest/job_control.rs"]
 mod job_control;
 #[path = "guest/terminal.rs"]
@@ -264,6 +267,10 @@ fn request(args: &[&str], session: &mut Option<Session>) -> Result<Value> {
             let hash = if offset == 0 { Some(digest(&p)?) } else { None };
             Ok(json!({"size":size,"data":B64.encode(bytes),"sha256":hash}))
         }
+        #[cfg(feature = "previews")]
+        ["app-preview-clock"] => app_preview::sample(),
+        #[cfg(feature = "previews")]
+        ["app-preview", port, until] => app_preview::read(port, until),
         ["tty", ..] => terminal::request(args, session, Session::start),
         _ => Err(invalid()),
     }

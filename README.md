@@ -41,6 +41,24 @@ sequence. A completed session no longer holds any PTY descriptor. Its
 final read is available until idle expiry or a new open. The operator
 interface keeps its original open, I/O and close responses.
 
+## One-use application snapshots in the lab
+
+The optional `previews` feature enables a fixed loopback read in the
+managed supervisor and the Linux guest helper. Build both sides together
+for the [isolated test](https://github.com/bitop-cells/cells-web#verify-member-app-snapshots).
+The installed worker profile leaves the feature off.
+
+Only the named running Ubuntu generation with network `none` qualifies.
+The supervisor checks the lease and samples the guest boot clock over
+vsock before giving the guest up to two seconds for one HTTP `GET /`.
+Both vsock exchanges share a four-second deadline. Delays reduce the
+guest budget even if the VM has no real-time clock.
+
+The guest accepts ports 1024–65535 except 3128 on IPv4 loopback. It
+requires a single 200 OK response with a 4 KiB header limit, an explicit
+length, up to 32 KiB of UTF-8 HTML and clean EOF. It discards headers.
+The controller sends the document to a separate offline renderer.
+
 ## Trusted compute internet profile
 
 The controller approves the runner. A second, independent worker policy
