@@ -26,6 +26,7 @@ mod insights;
 mod lifecycle;
 #[cfg(feature = "secrets")]
 mod secrets;
+mod wg_mesh;
 #[cfg(feature = "secrets")]
 pub use secrets::provision_secret_check;
 #[cfg(feature = "snapshots")]
@@ -888,6 +889,12 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
     }
     if let ["project-streams", keys @ ..] = args {
         return connections::streams(base, keys);
+    }
+    if let ["wg-status"] = args {
+        return wg_mesh::status(base);
+    }
+    if let ["wg-sync", spec_json] = args {
+        return wg_mesh::sync(base, spec_json);
     }
     // One generation-bound observation never triggers host-wide cleanup.
     // The supervisor still reconciles leases on its independent cadence.
