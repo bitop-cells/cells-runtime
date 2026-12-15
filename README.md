@@ -59,6 +59,29 @@ requires a single 200 OK response with a 4 KiB header limit, an explicit
 length, up to 32 KiB of UTF-8 HTML and clean EOF. It discards headers.
 The controller sends the document to a separate offline renderer.
 
+## Member shells and files in the lab
+
+The `member` feature is for the
+[disposable browser test](https://github.com/bitop-cells/cells-web#verify-browser-access).
+Build the guest and managed supervisor together. The worker selects a
+specific Ubuntu generation with network `none`. The guest checks its
+Ubuntu block device and requires loopback as its only network interface.
+
+The supervisor samples guest boot time and supplies two deadlines over
+vsock. A request has up to four seconds including the clock exchange.
+Opening a PTY also starts a separate watcher for the original access
+deadline. A later frame can shorten it. The watcher owns the unreaped
+shell and uses process handles for other jobs in its session. It runs
+during listener stalls and cleans up on shutdown. A detached process
+can create an independent session. The shell runs as root in the same
+guest filesystem the agent uses. Destroy the disposable VM after testing.
+
+File reads start at the data directory behind the guest's `/work` mount.
+They require Linux `openat2`, reject links and mount crossings and return
+at most the first 32 KiB of a regular file. Directory scans inspect at
+most 256 entries and return up to 128 safe names. A truncated listing
+can mean that the reader omitted an unsupported entry.
+
 ## Trusted compute internet profile
 
 The controller approves the runner. A second, independent worker policy

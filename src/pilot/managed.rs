@@ -18,7 +18,7 @@ const GIB: u64 = 1 << 30;
 mod arm_pool;
 mod broker;
 mod connections;
-#[cfg(feature = "previews")]
+#[cfg(any(feature = "previews", feature = "member"))]
 mod preview_channel;
 #[cfg(target_arch = "aarch64")]
 use arm_pool::pool;
@@ -239,8 +239,8 @@ impl Pilot {
         reply["id"] = json!(self.id);
         Ok(reply)
     }
-    #[cfg(feature = "previews")]
-    fn app_preview(&self, port: &str, expires: u64) -> Result<Value> {
+    #[cfg(any(feature = "previews", feature = "member"))]
+    fn timed_guest(&self, op: &str, rest: &[&str], expires: u64) -> Result<Value> {
         let remaining = || {
             let current = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -248,31 +248,52 @@ impl Pilot {
             Duration::from_secs(expires)
                 .checked_sub(current)
                 .filter(|d| !d.is_zero())
-                .ok_or_else(|| err("preview expired"))
+                .ok_or_else(|| err("guest access expired"))
         };
-        let until = Instant::now() + remaining()?.min(Duration::from_secs(4));
-        let exchange = |op, rest: &[&str]| {
+        let now = Instant::now();
+        let end = now + remaining()?.min(Duration::from_secs(120));
+        let until = end.min(now + Duration::from_secs(4));
+        let exchange = |command: &str, args: &[&str]| {
             let peer = preview_channel::Channel::connect(&self.dir().join("vsock"), until)?;
-            self.exchange_guest(peer, op, rest)
+            self.exchange_guest(peer, command, args)
         };
-        // Start the guest deadline from an earlier sample of *its* boot
-        // clock, never the time the GET command eventually arrives.
-        let stamp = exchange("app-preview-clock", &[])?;
+        // Charge both exchanges against one monotonic budget. The guest
+        // measures from its earlier boot clock sample, including transit.
+        let stamp = exchange(&format!("{op}-clock"), &[])?;
         let ms = stamp["uptime_ms"]
             .as_u64()
-            .ok_or_else(|| err("preview clock unavailable"))?;
-        let left = remaining()?
-            .min(until.saturating_duration_since(Instant::now()))
-            .min(Duration::from_secs(2))
-            .as_millis() as u64;
-        let deadline = ms
-            .checked_add(left)
-            .filter(|_| left > 0)
-            .ok_or_else(|| err("preview expired"))?;
-        let reply = exchange("app-preview", &[port, &deadline.to_string()])?;
+            .ok_or_else(|| err("guest clock unavailable"))?;
+        let deadline = |limit: Instant| {
+            let left = remaining()?
+                .min(limit.saturating_duration_since(Instant::now()))
+                .as_millis() as u64;
+            ms.checked_add(left)
+                .filter(|_| left > 0)
+                .map(|x| x.to_string())
+                .ok_or_else(|| err("guest access expired"))
+        };
+        let reply = match (op, rest) {
+            #[cfg(feature = "previews")]
+            ("app-preview", [port]) => exchange(
+                op,
+                &[
+                    port,
+                    &deadline(until.min(Instant::now() + Duration::from_secs(2)))?,
+                ],
+            )?,
+            #[cfg(feature = "member")]
+            ("member", args) => {
+                let frame = deadline(until)?;
+                let hard = deadline(end)?;
+                let mut wire = vec![frame.as_str(), hard.as_str()];
+                wire.extend_from_slice(args);
+                exchange(op, &wire)?
+            }
+            _ => return Err(err("invalid guest operation")),
+        };
         remaining()?;
         if Instant::now() >= until {
-            return Err(err("preview timed out"));
+            return Err(err("guest request timed out"));
         }
         Ok(reply)
     }
@@ -915,7 +936,35 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
                     {
                         return Err(err("invalid preview expiry"));
                     }
-                    cell.app_preview(port, deadline)
+                    cell.timed_guest("app-preview", &[port], deadline)
+                }
+                #[cfg(feature = "member")]
+                ("member", [expires, args @ ..])
+                    if cell.record().spec.network == "none"
+                        && cell.record().spec.image == "ubuntu:24.04"
+                        && cell.record().generation > 0
+                        && generation
+                            .is_some_and(|g| g == cell.record().generation.to_string())
+                        && matches!(
+                            args,
+                            ["file" | "entries" | "drop", _]
+                                | ["agent-read", _, _]
+                                | ["agent-open" | "agent-input", _, _, _]
+                                | ["agent-resize", _, _, _, _]
+                        ) =>
+                {
+                    let deadline = expires
+                        .parse::<u64>()
+                        .map_err(|_| err("invalid member expiry"))?;
+                    let current = now()?;
+                    if deadline.to_string() != *expires
+                        || deadline <= current
+                        || deadline > cell.record().expires_at
+                        || deadline > current.saturating_add(125)
+                    {
+                        return Err(err("invalid member expiry"));
+                    }
+                    cell.timed_guest("member", args, deadline)
                 }
                 ("fetch", [port]) => cell.fetch(port),
                 ("snapshot", [name]) => snapshot(&cell, name),

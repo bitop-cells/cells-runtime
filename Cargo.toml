@@ -6,6 +6,7 @@ publish = false
 repository = "https://github.com/bitop-cells/cells-runtime"
 
 [features]
+member = ["rustix/fs", "rustix/time"]
 previews = ["rustix/time"]
 
 [dependencies]

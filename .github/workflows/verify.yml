@@ -22,7 +22,7 @@ jobs:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
           repository: bitop-cells/cells-core
-          ref: 71b6e3064f11d27973e0edf09511cc9d7c139cc3
+          ref: edc83e4b0d62d9ded91c7a0b4b1381c0a5ed9e72
           ssh-key: ${{ secrets.CELLS_CORE_READ_KEY }}
           path: cells-core
           persist-credentials: false

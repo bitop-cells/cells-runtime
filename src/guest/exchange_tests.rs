@@ -540,3 +540,54 @@ fn write_budget_starts_at_reply_not_before_request_execution() {
     assert!(session.is_some());
     assert_eof(&mut client);
 }
+
+#[cfg(feature = "member")]
+#[test]
+fn blocked_reply_cannot_hold_a_member_shell_past_its_deadline() {
+    let (mut server, mut client) = UnixStream::pair().unwrap();
+    prefill_send_buffer(&mut server);
+    let (mut session, _other) = socket_session();
+    client.write_all(&frame_request(&["member-clock"])).unwrap();
+    let start = Instant::now();
+    session.as_mut().unwrap().member_end = Some(start + Duration::from_millis(65));
+    let result = exchange_with(
+        server,
+        &mut session,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    );
+    assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+    assert!(start.elapsed() < Duration::from_millis(700));
+    assert!(session.is_none());
+}
+
+#[cfg(feature = "member")]
+#[test]
+fn blocked_file_or_open_reply_is_clamped_before_delivery() {
+    for op in ["file", "agent-open"] {
+        let (mut peer, _reader) = UnixStream::pair().unwrap();
+        prefill_send_buffer(&mut peer);
+        let start = Instant::now();
+        let ms = boot_clock::uptime_ms().unwrap();
+        let frame = (ms + 120).to_string();
+        let end = (ms + if op == "file" { 2000 } else { 55 }).to_string();
+        let mut session = None;
+        let result = respond(
+            peer,
+            &["member", &frame, &end, op],
+            &mut session,
+            Duration::from_secs(2),
+            |_, s| {
+                if op == "agent-open" {
+                    *s = socket_session().0;
+                    s.as_mut().unwrap().member_end = Some(start + Duration::from_millis(55));
+                }
+                Ok(json!({"ok":true}))
+            },
+        );
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_millis(750));
+        reap_idle(&mut session);
+        assert!(session.is_none());
+    }
+}

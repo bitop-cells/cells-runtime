@@ -150,7 +150,7 @@ impl Pty {
         }
     }
 
-    fn read_chunk(&mut self, pending: &mut Vec<u8>, start: Instant) -> Result<bool> {
+    fn read_chunk(&mut self, pending: &mut Vec<u8>, until: Instant) -> Result<bool> {
         pending.resize(CHUNK, 0);
         loop {
             match self.master.read(pending) {
@@ -159,11 +159,14 @@ impl Pty {
                     return Ok(n == 0);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    if start.elapsed() > Duration::from_millis(65) {
+                    if Instant::now() >= until {
                         pending.clear();
                         return Ok(false);
                     }
-                    thread::sleep(Duration::from_millis(8));
+                    thread::sleep(
+                        Duration::from_millis(8)
+                            .min(until.saturating_duration_since(Instant::now())),
+                    );
                 }
                 Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => {
                     pending.clear();
@@ -191,13 +194,17 @@ fn write_input(session: &mut Option<Session>, bytes: &[u8]) -> Result<()> {
 
 fn read_output(session: &mut Option<Session>) -> Result<Value> {
     let s = session.as_mut().ok_or_else(invalid)?;
+    let limit = s.deadline();
     if let Some(pty) = &mut s.pty {
         s.last = Instant::now();
         if s.agent.is_some() {
             pty.finish_exited();
         }
         if s.pending.is_empty() {
-            match pty.read_chunk(&mut s.pending, s.last) {
+            match pty.read_chunk(
+                &mut s.pending,
+                limit.min(s.last + Duration::from_millis(65)),
+            ) {
                 Ok(true) => s.pty = None,
                 Ok(false) => {}
                 Err(e) => {

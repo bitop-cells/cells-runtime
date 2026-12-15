@@ -97,8 +97,20 @@ fn terminal_size(rows: &str, cols: &str) -> Result<Winsize> {
 #[cfg(feature = "previews")]
 #[path = "guest/app_preview.rs"]
 mod app_preview;
+#[cfg(any(feature = "previews", feature = "member"))]
+#[path = "guest/boot_clock.rs"]
+mod boot_clock;
+#[cfg(feature = "member")]
+#[path = "guest/browse.rs"]
+mod browse;
 #[path = "guest/job_control.rs"]
 mod job_control;
+#[cfg(feature = "member")]
+#[path = "guest/lifetime.rs"]
+mod lifetime;
+#[cfg(feature = "member")]
+#[path = "guest/member.rs"]
+mod member;
 #[path = "guest/terminal.rs"]
 mod terminal;
 
@@ -110,8 +122,12 @@ struct Session {
     pty: Option<Pty>,
     pending: Vec<u8>,
     last: Instant,
+    #[cfg(feature = "member")]
+    member_end: Option<Instant>,
 }
 struct Pty {
+    #[cfg(feature = "member")]
+    watch: Option<lifetime::Watch>,
     child: Option<Child>,
     master: File,
 }
@@ -128,11 +144,15 @@ impl Session {
             key: key.into(),
             agent: None,
             pty: Some(Pty {
+                #[cfg(feature = "member")]
+                watch: None,
                 child: None,
                 master,
             }),
             pending: Vec::new(),
             last: Instant::now(),
+            #[cfg(feature = "member")]
+            member_end: None,
         }
     }
 
@@ -181,7 +201,12 @@ impl Session {
     }
 
     fn deadline(&self) -> Instant {
-        self.last + TTY_IDLE
+        let idle = self.last + TTY_IDLE;
+        #[cfg(feature = "member")]
+        if let Some(end) = self.member_end {
+            return end.min(idle);
+        }
+        idle
     }
 }
 fn reap_idle(session: &mut Option<Session>) {
@@ -268,9 +293,20 @@ fn request(args: &[&str], session: &mut Option<Session>) -> Result<Value> {
             Ok(json!({"size":size,"data":B64.encode(bytes),"sha256":hash}))
         }
         #[cfg(feature = "previews")]
-        ["app-preview-clock"] => app_preview::sample(),
+        ["app-preview-clock"] => boot_clock::sample(),
         #[cfg(feature = "previews")]
         ["app-preview", port, until] => app_preview::read(port, until),
+        #[cfg(feature = "member")]
+        ["member-clock"] => boot_clock::sample(),
+        #[cfg(feature = "member")]
+        ["member", remaining @ ..] => member::request(remaining, session),
+        #[cfg(feature = "member")]
+        ["tty", op, ..]
+            if !matches!(*op, "agent-open" | "open")
+                && session.as_ref().is_some_and(|s| s.member_end.is_some()) =>
+        {
+            Err(invalid())
+        }
         ["tty", ..] => terminal::request(args, session, Session::start),
         _ => Err(invalid()),
     }
@@ -451,8 +487,36 @@ fn exchange_with(
         }
     };
     let args: Vec<_> = args.iter().map(String::as_str).collect();
+    respond(peer, &args, session, write_timeout, request)
+}
+
+fn respond(
+    peer: impl Write + AsFd,
+    args: &[&str],
+    session: &mut Option<Session>,
+    write_timeout: Duration,
+    handle: impl FnOnce(&[&str], &mut Option<Session>) -> Result<Value>,
+) -> Result<()> {
     let mut writer = DeadlineWriter::new(peer, write_timeout);
-    let result = reply(&mut writer, &args, session);
+    #[cfg(feature = "member")]
+    let limit = match args {
+        ["member", args @ ..] => {
+            Some(member::bounds(args).map_or_else(|_| Instant::now(), |v| v.0))
+        }
+        _ => None,
+    };
+    let response = handle(args, session);
+    // Count response backpressure against the original frame budget even
+    // for file-only reads. Include a PTY created by this very request.
+    #[cfg(feature = "member")]
+    if let Some(end) = limit
+        .into_iter()
+        .chain(session.as_ref().and_then(|s| s.member_end))
+        .min()
+    {
+        writer.deadline = Some(end.min(Instant::now() + write_timeout));
+    }
+    let result = deliver(&mut writer, args, session, response);
     reap_idle(session);
     result
 }
@@ -464,8 +528,18 @@ fn exchange(peer: VsockStream, session: &mut Option<Session>) -> Result<()> {
 #[cfg(test)]
 #[path = "guest/exchange_tests.rs"]
 mod exchange_tests;
+#[cfg(test)]
 fn reply(peer: &mut impl Write, args: &[&str], session: &mut Option<Session>) -> Result<()> {
-    let Ok(result) = request(args, session) else {
+    let response = request(args, session);
+    deliver(peer, args, session, response)
+}
+fn deliver(
+    peer: &mut impl Write,
+    args: &[&str],
+    session: &mut Option<Session>,
+    response: Result<Value>,
+) -> Result<()> {
+    let Ok(result) = response else {
         return write_frame(peer, &json!({"error":"guest rejected request"}));
     };
     reply_ok(peer, args, session, &result)
