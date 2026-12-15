@@ -20,6 +20,8 @@ mod broker;
 mod connections;
 #[cfg(feature = "insights")]
 mod insights;
+#[cfg(feature = "lifecycle")]
+mod lifecycle;
 #[cfg(feature = "insights")]
 mod measurement;
 #[cfg(any(feature = "previews", feature = "member"))]
@@ -303,11 +305,15 @@ impl Pilot {
     }
 
     fn boot(&mut self) -> Result<Value> {
+        self.boot_if(|| Ok(()))
+    }
+    fn boot_if(&mut self, check: impl Fn() -> Result<()>) -> Result<Value> {
         let dir = self.dir();
         if self.deleting() || !self.absent()? {
             return Err(err("not stopped"));
         }
         broker::check_policy(self)?;
+        check()?;
         let r = self.record.as_mut().unwrap();
         r.generation += 1;
         persist(&dir, r)?;
@@ -320,7 +326,7 @@ impl Pilot {
                 fs::remove_file(sock)?;
             }
         }
-        self.start()?;
+        self.start_if(check)?;
         if let Err(e) = broker::ensure(self, true) {
             self.force_stop()?;
             return Err(e);
@@ -784,6 +790,11 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
     #[cfg(feature = "insights")]
     if let ["stats", reference, "bounded-v1"] = args {
         return insights::sample(base, reference);
+    }
+    // Reject malformed or unsupported versions before sweep can mutate the store.
+    #[cfg(feature = "lifecycle")]
+    if let ["status" | "start" | "stop" | "delete", _, _, ..] = args {
+        return lifecycle::dispatch(base, args);
     }
     let health = sweep(base);
     let healthy = health.is_ok();

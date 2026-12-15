@@ -176,6 +176,9 @@ impl Pilot {
         Ok(report)
     }
     fn start(&self) -> Result<()> {
+        self.start_if(|| Ok(()))
+    }
+    fn start_if(&self, check: impl Fn() -> Result<()>) -> Result<()> {
         if !self.absent()? {
             return Err(err("unit already exists"));
         }
@@ -216,6 +219,7 @@ impl Pilot {
             fs::remove_file(&log)?;
         }
         File::create_new(&log)?;
+        check()?;
         #[cfg(target_arch = "aarch64")]
         self.arm_start()?;
         #[cfg(target_arch = "x86_64")]
@@ -298,7 +302,7 @@ impl Pilot {
         }
         Ok(())
     }
-    fn send(&self, line: &str) -> Result<File> {
+    fn send(&self, line: &str, check: impl FnOnce() -> Result<()>) -> Result<File> {
         if self.property("ActiveState")? != "active" {
             return Err(err("Cell not running"));
         }
@@ -311,15 +315,19 @@ impl Pilot {
         if !input.metadata()?.file_type().is_fifo() {
             return Err(err("expected FIFO"));
         }
+        check()?;
         input.write_all(line.as_bytes())?;
         Ok(log)
     }
     fn exec(&self, code: &str) -> Result<Value> {
+        self.exec_if(code, || Ok(()))
+    }
+    fn exec_if(&self, code: &str, check: impl FnOnce() -> Result<()>) -> Result<Value> {
         if code.is_empty() || code.len() > 1024 || code.contains('\0') {
             return Err(err("use 1 to 1024 bytes of shell input"));
         }
         let key = nonce()?;
-        let mut log = self.send(&format!("{} {}\n", key, STANDARD.encode(code)))?;
+        let mut log = self.send(&format!("{} {}\n", key, STANDARD.encode(code)), check)?;
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut output = Vec::new();
         let begin = format!("BEGIN:{key}\n");
@@ -360,7 +368,10 @@ impl Pilot {
         if self.absent()? {
             return Ok(());
         }
-        let log = self.send("halt\n")?;
+        self.halt_if(|| Ok(()))
+    }
+    fn halt_if(&self, check: impl FnOnce() -> Result<()>) -> Result<()> {
+        let log = self.send("halt\n", check)?;
         if !self.wait_absent()? {
             return Err(err("guest did not stop cleanly; disk retained"));
         }

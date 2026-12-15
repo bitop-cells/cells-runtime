@@ -86,6 +86,24 @@ at most the first 32 KiB of a regular file. Directory scans inspect at
 most 256 entries and return up to 128 safe names. A truncated listing
 can mean that the reader omitted an unsupported entry.
 
+## Approved power changes in the lab
+
+The optional `lifecycle` feature handles a generation-qualified status
+probe and one guarded stop, start or deletion under the supervisor lock.
+The probe must identify the supported protocol. A worker without that
+support cannot accept the member command. The worker verifies the Cell,
+name, lease, generation, deadline and power state. Only isolated Ubuntu
+24.04 is eligible.
+
+Stop uses the same guest quiescence check as the launcher and refuses a
+busy guest. Start checks capacity again and keeps the original expiry
+and scratch disk. Delete requires a stopped Cell with an absent unit.
+The existing cleanup path must confirm removal of the unit and disk.
+Once an operation has begun, a lost or late response cannot undo it.
+
+See the [offline test and its limits](https://github.com/bitop-cells/cells-web#verify-approved-cell-actions).
+The feature is disabled in standard builds.
+
 ## Resource measurements in the lab
 
 The optional `insights` build accepts a bounded `stats` request for one
