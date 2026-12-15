@@ -22,6 +22,10 @@ mod connections;
 mod insights;
 #[cfg(feature = "lifecycle")]
 mod lifecycle;
+#[cfg(feature = "secrets")]
+mod secrets;
+#[cfg(feature = "secrets")]
+pub use secrets::provision_secret_check;
 #[cfg(feature = "snapshots")]
 pub(super) mod snapshots;
 #[cfg(feature = "snapshots")]
@@ -32,7 +36,7 @@ pub(super) mod volumes;
 pub use volumes::provision_volume;
 #[cfg(feature = "insights")]
 mod measurement;
-#[cfg(any(feature = "previews", feature = "member"))]
+#[cfg(any(feature = "previews", feature = "member", feature = "secrets"))]
 mod preview_channel;
 #[cfg(target_arch = "aarch64")]
 use arm_pool::pool;
@@ -41,6 +45,8 @@ fn pool() -> Result<Resources> {
     Ok(POOL)
 }
 const OWNED: &[&str] = &[
+    #[cfg(feature = "secrets")]
+    "secret-spent",
     #[cfg(feature = "snapshots")]
     "clean-stop",
     "vsock",
@@ -846,6 +852,15 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
         .mode(0o600)
         .open(base.join("lock"))?;
     guard.try_lock().map_err(|_| err("host busy"))?;
+    #[cfg(feature = "secrets")]
+    if let Some(result) = secrets::gate(base, args)? {
+        return Ok(result);
+    }
+    #[cfg(not(feature = "secrets"))]
+    match base.join("secret-check.json").symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        _ => return Err(err("store requires secret check support")),
+    }
     #[cfg(not(feature = "snapshots"))]
     match base.join("agent-snapshot").symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),

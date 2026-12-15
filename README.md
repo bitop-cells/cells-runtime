@@ -296,6 +296,26 @@ files or an inconsistent slot require operator inspection. Never edit
 the slot, remove a rollback marker or attach the image as a volume.
 The test covers guest lifecycles within a single disposable host.
 
+### Synthetic check lab
+
+The [isolated test](https://github.com/bitop-cells/cells-web#verify-a-one-use-synthetic-check)
+builds a separate ARM64 guest with `secrets` and provisions an empty
+RAM-only worker store. The test guest has no serial shell, network
+adapter, terminal or file service. An ordinary image cannot answer its
+private handshake. The worker accepts only fresh, isolated Ubuntu nano
+launches and refuses to start a stopped Cell again.
+
+The supervisor spends the attempt before opening the socket. It makes
+a synthetic test value in memory, with a recognizable prefix and 20
+random bytes. A fixed verifier reads the value, a hash of the approved
+work and a commitment on anonymous standard input. Only its exit status
+matters. The exchange has four seconds at most and reserves five seconds
+for clock skew. A lost reply leaves the attempt spent.
+
+This test trusts the supervisor, guest kernel, init and verifier. Use
+only the disposable fixture. It has no interface for real credentials,
+project scripts or user-selected executables.
+
 ### Private service diagnostic
 
 The [service probe](examples/service_probe.rs) is a separate Linux AMD64

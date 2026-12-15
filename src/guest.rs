@@ -97,7 +97,7 @@ fn terminal_size(rows: &str, cols: &str) -> Result<Winsize> {
 #[cfg(feature = "previews")]
 #[path = "guest/app_preview.rs"]
 mod app_preview;
-#[cfg(any(feature = "previews", feature = "member"))]
+#[cfg(any(feature = "previews", feature = "member", feature = "secrets"))]
 #[path = "guest/boot_clock.rs"]
 mod boot_clock;
 #[cfg(feature = "member")]
@@ -111,6 +111,9 @@ mod lifetime;
 #[cfg(feature = "member")]
 #[path = "guest/member.rs"]
 mod member;
+#[cfg(feature = "secrets")]
+#[path = "guest/secret.rs"]
+mod secret;
 #[path = "guest/terminal.rs"]
 mod terminal;
 
@@ -646,6 +649,22 @@ mod tty_tests;
 
 pub fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
+        #[cfg(feature = "secrets")]
+        Some("secret-check-v1") => {
+            if secret::serve().is_err() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        #[cfg(feature = "secrets")]
+        Some("verify-stdin-v1") => {
+            if secret::verify().is_err() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "secrets"))]
+        Some("secret-check-v1" | "verify-stdin-v1") => return Err(invalid()),
         Some("packages") => {
             thread::spawn(proxy);
             thread::spawn(dns);

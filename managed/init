@@ -86,7 +86,17 @@ case " $(cat /proc/cmdline) " in
         ;;
     *) if test -b /dev/vdc; then fail; fi ;;
 esac
-/bin/cells-guest "$mode" </dev/null &
+if test -e /etc/cells-secret-check; then
+    # Only the isolated test initrd contains this marker. The verifier
+    # gets one private channel. There is no serial shell or file service.
+    test "$(cat /etc/cells-secret-check)" = verify-synthetic-v1 &&
+        test "$mode" = isolated && test -z "$volume" && test -b /dev/vdb &&
+        test ! -e /sys/class/net/eth0 && ulimit -c 0 || fail
+    mode=secret-check-v1
+    /bin/cells-guest "$mode" </dev/null >/dev/null 2>&1 &
+else
+    /bin/cells-guest "$mode" </dev/null &
+fi
 helper=$!
 sleep 0.05
 kill -0 "$helper" || fail
@@ -129,6 +139,7 @@ while read -r nonce payload; do
         reboot -f
         break
     fi
+    if test "$mode" = secret-check-v1; then continue; fi
     if test -n "$unmounted"; then
         printf 'BEGIN:%s\n\nEND:%s:125\n' "$nonce" "$nonce"
         continue

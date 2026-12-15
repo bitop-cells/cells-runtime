@@ -12,6 +12,7 @@ pub(super) fn uptime_ms() -> io::Result<u64> {
         .ok_or_else(invalid)
 }
 
+#[cfg(any(feature = "previews", feature = "member"))]
 pub(super) fn sample() -> io::Result<Value> {
     Ok(json!({"uptime_ms": uptime_ms()?}))
 }
