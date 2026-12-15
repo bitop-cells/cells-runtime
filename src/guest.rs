@@ -103,6 +103,9 @@ mod boot_clock;
 #[cfg(feature = "member")]
 #[path = "guest/browse.rs"]
 mod browse;
+#[cfg(feature = "containers")]
+#[path = "guest/container.rs"]
+mod container;
 #[path = "guest/job_control.rs"]
 mod job_control;
 #[cfg(feature = "member")]
@@ -186,7 +189,18 @@ impl Session {
             .env("TERM", "xterm-256color")
             .env("HOME", "/root")
             .env("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin");
-        if Path::new("/dev/vdb").exists() {
+        if cfg!(feature = "containers")
+            && std::env::args_os().nth(1).as_deref()
+                == Some(std::ffi::OsStr::new("container-io-v1"))
+        {
+            cmd.current_dir("/work")
+                .env_clear()
+                .env("TERM", "xterm-256color")
+                .env("HOME", "/work")
+                .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                .args(UBUNTU_SHELL)
+                .args(["--noprofile", "--norc", "-i"]);
+        } else if Path::new("/dev/vdb").exists() {
             cmd.args(["/bin/chroot", "/work/root"])
                 .args(UBUNTU_SHELL)
                 .args(["-c", "cd /work && exec /bin/bash -i"]);
@@ -649,6 +663,22 @@ mod tty_tests;
 
 pub fn run() -> Result<()> {
     match std::env::args().nth(1).as_deref() {
+        #[cfg(feature = "containers")]
+        Some("container-init-v1") => {
+            if container::init().is_err() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        #[cfg(feature = "containers")]
+        Some("container-io-v1") => {
+            if std::env::args_os().len() != 2 || container::serve().is_err() {
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        #[cfg(not(feature = "containers"))]
+        Some("container-io-v1" | "container-init-v1") => return Err(invalid()),
         #[cfg(feature = "secrets")]
         Some("secret-check-v1") => {
             if secret::serve().is_err() {
