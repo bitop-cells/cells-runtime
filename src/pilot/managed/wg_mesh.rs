@@ -192,21 +192,15 @@ fn write_secret_file(path: &Path, contents: &str) -> io::Result<()> {
 }
 
 fn wg_binary() -> Option<&'static str> {
-    for path in ["/usr/bin/wg", "/usr/sbin/wg", "/bin/wg"] {
-        if Path::new(path).is_file() {
-            return Some(path);
-        }
-    }
-    None
+    ["/usr/bin/wg", "/usr/sbin/wg", "/bin/wg"]
+        .into_iter()
+        .find(|&path| Path::new(path).is_file())
 }
 
 fn wg_quick_binary() -> Option<&'static str> {
-    for path in ["/usr/bin/wg-quick", "/usr/sbin/wg-quick"] {
-        if Path::new(path).is_file() {
-            return Some(path);
-        }
-    }
-    None
+    ["/usr/bin/wg-quick", "/usr/sbin/wg-quick"]
+        .into_iter()
+        .find(|&path| Path::new(path).is_file())
 }
 
 fn derive_pubkey(wg: &str, private_key: &str) -> io::Result<String> {
