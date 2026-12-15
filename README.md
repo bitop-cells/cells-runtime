@@ -272,6 +272,30 @@ The disposable test removes its own disk only after checking the final
 state, absence of live guests and empty allocation inventory. There is
 no production recovery or migration procedure for this experiment.
 
+### Agent scratch snapshots
+
+The [snapshot lab](https://github.com/bitop-cells/cells-web#verify-agent-snapshots-and-clones)
+reserves one slot on a private ARM64 worker. The optional `snapshots`
+build accepts a cleanly halted, isolated nano Ubuntu Cell. The supervisor
+checks the original disk identity, boot generation, lease and unit
+absence. It refuses an attached volume. Clean halt assumes a trusted
+guest reporting shutdown over the serial channel.
+
+Saving copies the entire 1 GiB scratch disk, including the writable OS
+and potentially deleted data. Keep credentials and sensitive files out
+of this lab. A saved image occupies capacity until explicit removal.
+The 30-minute deadline closes admission to new clones. Already running
+copies have independent five-minute leases.
+
+The supervisor verifies the SHA-256 while making an independent disk.
+It stages a teardown marker before publishing the allocation and clears
+it only after the first guest reports ready and the unit is running.
+Interrupted launches remain subject to reconciliation. If the worker
+cannot verify unit absence, leave the disk in place. Unexpected staging
+files or an inconsistent slot require operator inspection. Never edit
+the slot, remove a rollback marker or attach the image as a volume.
+The test covers guest lifecycles within a single disposable host.
+
 ### Private service diagnostic
 
 The [service probe](examples/service_probe.rs) is a separate Linux AMD64

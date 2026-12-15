@@ -391,6 +391,8 @@ impl Pilot {
         #[cfg(feature = "volumes")]
         if self.record.is_some() {
             managed::volumes::halted(self, &response)?;
+            #[cfg(feature = "snapshots")]
+            managed::snapshots::halted(self)?;
         }
         Ok(())
     }

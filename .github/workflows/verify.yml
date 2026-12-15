@@ -14,7 +14,7 @@ jobs:
       - uses: actions/checkout@9f698171ed81b15d1823a05fc7211befd50c8ae0 # v6.0.3
         with:
           repository: bitop-cells/cells-core
-          ref: 4b9832ac7000e83d7533ad4383373c9767d460c5
+          ref: 633e3d37d43ae94bf264bb448d3ed5b369cb9ef1
           path: cells-core
           persist-credentials: false
       - name: Use the verified Rust toolchain

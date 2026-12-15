@@ -22,6 +22,10 @@ mod connections;
 mod insights;
 #[cfg(feature = "lifecycle")]
 mod lifecycle;
+#[cfg(feature = "snapshots")]
+pub(super) mod snapshots;
+#[cfg(feature = "snapshots")]
+pub use snapshots::provision_snapshot;
 #[cfg(feature = "volumes")]
 pub(super) mod volumes;
 #[cfg(feature = "volumes")]
@@ -36,7 +40,9 @@ use arm_pool::pool;
 fn pool() -> Result<Resources> {
     Ok(POOL)
 }
-const OWNED: [&str; 10] = [
+const OWNED: &[&str] = &[
+    #[cfg(feature = "snapshots")]
+    "clean-stop",
     "vsock",
     "vsock_9000",
     "vsock_9001",
@@ -314,14 +320,25 @@ impl Pilot {
         self.boot_if(|| Ok(()))
     }
     fn boot_if(&mut self, check: impl Fn() -> Result<()>) -> Result<Value> {
+        if self.deleting() {
+            return Err(err("not stopped"));
+        }
+        self.boot_stopped(check)?;
+        self.observed()
+    }
+    // Callers either verified normal admission or own a freshly staged clone
+    // with a durable rollback marker, under the same store lock.
+    fn boot_stopped(&mut self, check: impl Fn() -> Result<()>) -> Result<()> {
         let dir = self.dir();
-        if self.deleting() || !self.absent()? {
+        if !self.absent()? {
             return Err(err("not stopped"));
         }
         broker::check_policy(self)?;
         #[cfg(feature = "volumes")]
         volumes::check_boot(self)?;
         check()?;
+        #[cfg(feature = "snapshots")]
+        snapshots::invalidate(self)?;
         let r = self.record.as_mut().unwrap();
         r.generation += 1;
         #[cfg(not(feature = "volumes"))]
@@ -351,7 +368,7 @@ impl Pilot {
             self.force_stop()?;
             return Err(e);
         }
-        self.observed()
+        Ok(())
     }
 }
 
@@ -453,6 +470,8 @@ fn capacity(base: &Path, skip: Option<&str>, pool: Resources) -> Result<(Resourc
     let mut free = pool;
     #[cfg(feature = "volumes")]
     volumes::reserve(base, &mut free)?;
+    #[cfg(feature = "snapshots")]
+    snapshots::reserve(base, &mut free)?;
     let mut present = true;
     for cell in inventory(base)? {
         let mut cost = cell.record().spec.cost();
@@ -544,6 +563,32 @@ fn create(base: &Path, spec: Launch, source: Option<&Path>) -> Result<Pilot> {
     if source.is_some() && matches!(spec.network.as_str(), "internet" | "project") {
         return Err(err("network requires a fresh Ubuntu disk"));
     }
+    let size = u64::from(spec.resources.scratch_gib) * GIB;
+    create_with(
+        base,
+        spec,
+        |disk| {
+            if let Some(source) = source {
+                copy_disk(source, disk)
+            } else {
+                File::create_new(disk)?.set_len(size)?;
+                checked(
+                    Command::new("/usr/sbin/mkfs.ext4")
+                        .args(["-q", "-F", "-m", "0"])
+                        .arg(disk),
+                )
+            }
+        },
+        |_| Ok(()),
+    )
+}
+
+fn create_with(
+    base: &Path,
+    spec: Launch,
+    initialize: impl FnOnce(&Path) -> Result<()>,
+    before_publish: impl FnOnce(&Path) -> Result<()>,
+) -> Result<Pilot> {
     admit(base, &spec, None)?;
     if inventory(base)?
         .iter()
@@ -571,16 +616,11 @@ fn create(base: &Path, spec: Launch, source: Option<&Path>) -> Result<Pilot> {
         fs::write(dir.join("id"), &cell.id)?;
         fs::write(dir.join("config.json"), cell.config().to_string())?;
         let disk = dir.join("scratch.ext4");
-        if let Some(source) = source {
-            copy_disk(source, &disk)?
-        } else {
-            File::create_new(&disk)?
-                .set_len(u64::from(cell.record().spec.resources.scratch_gib) * GIB)?;
-            checked(
-                Command::new("/usr/sbin/mkfs.ext4")
-                    .args(["-q", "-F", "-m", "0"])
-                    .arg(&disk),
-            )?;
+        initialize(&disk)?;
+        #[cfg(feature = "snapshots")]
+        if base.join("agent-snapshot").try_exists()? {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&disk, fs::Permissions::from_mode(0o600))?;
         }
         #[cfg(target_arch = "aarch64")]
         reserve_disk(&disk)?;
@@ -590,6 +630,7 @@ fn create(base: &Path, spec: Launch, source: Option<&Path>) -> Result<Pilot> {
         if now()? >= expires_at {
             return Err(err("lease expired during disk preparation"));
         }
+        before_publish(&dir)?;
         fs::rename(&dir, cell.dir())?;
         File::open(base)?.sync_all()
     })();
@@ -805,6 +846,11 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
         .mode(0o600)
         .open(base.join("lock"))?;
     guard.try_lock().map_err(|_| err("host busy"))?;
+    #[cfg(not(feature = "snapshots"))]
+    match base.join("agent-snapshot").symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        _ => return Err(err("store requires snapshot support")),
+    }
     #[cfg(not(feature = "volumes"))]
     match base.join("volume").symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -842,6 +888,8 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
         health?;
     }
     match args {
+        #[cfg(feature = "snapshots")]
+        ["snapshot-v1", ..] => snapshots::dispatch(base, args),
         ["project-open", key, policy] => connections::open(base, key, policy),
         ["project-split", key, policy] => connections::open_split(base, key, policy),
         ["reconcile"] => Ok(json!({"ok":true})),
