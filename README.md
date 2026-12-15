@@ -1,5 +1,9 @@
 # cells-runtime
 
+To run your own fleet, [install the controller](https://docs.cells.bitop.dev/docs/operators/installation)
+and [register a Linux worker](https://docs.cells.bitop.dev/docs/operators/hosts).
+The worker guide includes the static guest build and matching kernel checks.
+
 The [managed fleet](https://github.com/bitop-cells/cells-docs/blob/main/FLEET.md)
 uses `src/pilot/managed.rs` alongside the original single-slot pilot.
 Clone cells-core as a sibling for both. See [agent installation](https://github.com/bitop-cells/cells-agent)
