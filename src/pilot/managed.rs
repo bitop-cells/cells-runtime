@@ -20,12 +20,14 @@ const GIB: u64 = 1 << 30;
 mod arm_pool;
 mod broker;
 mod connections;
+pub mod egress_sync;
 #[cfg(feature = "insights")]
 mod insights;
 #[cfg(feature = "lifecycle")]
 mod lifecycle;
 #[cfg(feature = "secrets")]
 mod secrets;
+mod storage_dataplane;
 mod wg_mesh;
 #[cfg(feature = "secrets")]
 pub use secrets::provision_secret_check;
@@ -895,6 +897,33 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
     }
     if let ["wg-sync", spec_json] = args {
         return wg_mesh::sync(base, spec_json);
+    }
+    if let ["vol-create", spec_json] = args {
+        return storage_dataplane::vol_create(base, spec_json);
+    }
+    if let ["vol-delete", spec_json] = args {
+        return storage_dataplane::vol_delete(base, spec_json);
+    }
+    if let ["vol-snapshot", spec_json] = args {
+        return storage_dataplane::vol_snapshot(base, spec_json);
+    }
+    if let ["vol-snapshot-delete", spec_json] = args {
+        return storage_dataplane::vol_snapshot_delete(base, spec_json);
+    }
+    if let ["vol-restore", spec_json] = args {
+        return storage_dataplane::vol_restore(base, spec_json);
+    }
+    if let ["orphan-scan"] = args {
+        return storage_dataplane::orphan_scan(base);
+    }
+    if let ["orphan-reclaim", path] = args {
+        return storage_dataplane::orphan_reclaim(base, path);
+    }
+    if let ["egress-status"] = args {
+        return egress_sync::status(base);
+    }
+    if let ["egress-sync", payload_json] = args {
+        return egress_sync::sync(base, payload_json);
     }
     // One generation-bound observation never triggers host-wide cleanup.
     // The supervisor still reconciles leases on its independent cadence.
