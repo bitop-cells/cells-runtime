@@ -21,10 +21,16 @@ mod arm_pool;
 mod broker;
 mod connections;
 pub mod egress_sync;
+mod gpu;
+pub mod image_sync;
 #[cfg(feature = "insights")]
 mod insights;
 #[cfg(feature = "lifecycle")]
 mod lifecycle;
+mod sdn;
+pub use sdn::{
+    ScopedDnsHandle, SdnSyncSpec, handle_dns_packet, serve_scoped_dns, serve_scoped_dns_mapped,
+};
 #[cfg(feature = "secrets")]
 mod secrets;
 mod storage_dataplane;
@@ -201,6 +207,7 @@ impl Pilot {
         }
         #[cfg(feature = "volumes")]
         volumes::release(self)?;
+        let _ = gpu::release_cell(&self.base, &self.id);
         fs::rename(&dir, &target)?;
         File::open(&self.base)?.sync_all()?;
         cleanup(&target)?;
@@ -925,6 +932,33 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
     if let ["egress-sync", payload_json] = args {
         return egress_sync::sync(base, payload_json);
     }
+    if let ["gpu-inventory"] = args {
+        return gpu::inventory(base);
+    }
+    if let ["gpu-claim", cell_id, device_id, rest @ ..] = args {
+        return gpu::claim(base, cell_id, device_id, rest);
+    }
+    if let ["gpu-release", cell_id, rest @ ..] = args {
+        return gpu::release(base, cell_id, rest);
+    }
+    if let ["gpu-reconcile", active @ ..] = args {
+        return gpu::reconcile(base, active);
+    }
+    if let ["sdn-status"] = args {
+        return sdn::status(base);
+    }
+    if let ["sdn-sync", spec_json] = args {
+        return sdn::sync(base, spec_json);
+    }
+    if let ["image-inventory"] = args {
+        return image_sync::inventory(base);
+    }
+    if let ["image-sync", spec_json] = args {
+        return image_sync::sync(base, spec_json);
+    }
+    if let ["image-prune", id] = args {
+        return image_sync::prune(base, id);
+    }
     // One generation-bound observation never triggers host-wide cleanup.
     // The supervisor still reconciles leases on its independent cadence.
     #[cfg(feature = "insights")]
@@ -1064,6 +1098,7 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
                 }
                 ("stop", []) => {
                     let _ = connections::withdraw(id);
+                    let _ = gpu::release_cell(base, id);
                     cell.stop()?;
                     if matches!(cell.record().spec.network.as_str(), "internet" | "packages") {
                         // The VMM has exited. Invalidate the monitor even if

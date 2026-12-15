@@ -17,7 +17,7 @@ member = ["rustix/fs", "rustix/time"]
 previews = ["rustix/time"]
 
 [dependencies]
-cells-core = { path = "../cells-core" }
+cells-core = { path = "../cells-core", features = ["sdn"] }
 serde = { version = "1", features = ["derive"] }
 base64 = "0.22"
 serde_json = "1"
