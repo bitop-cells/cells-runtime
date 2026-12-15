@@ -241,6 +241,13 @@ in inspect describe online CPUs, Linux usable memory and the primary NVMe
 device on Spark. Only the managed pool and current availability determine
 placement. Missing hardware telemetry does not change admission.
 
+### Development image lab
+
+The [offline Go recipe](managed/development/README.md) builds an ARM64
+Ubuntu scratch disk twice, compares the results and checks them against
+an independent digest. It uses a disposable Firecracker test host.
+Standard workers keep their existing boot assets and image choices.
+
 ### Private service diagnostic
 
 The [service probe](examples/service_probe.rs) is a separate Linux AMD64

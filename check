@@ -6,6 +6,7 @@ for dep in cells-core; do
   [[ -f "../$dep/Cargo.toml" ]] || { echo "Missing sibling ../$dep" >&2; exit 1; }
 done
 cargo fmt --check
+python3 -B -W error -m unittest discover -s managed/development -p 'test_*.py'
 cargo test --locked --quiet
 [[ ${1:-full} == full ]] || exit 0
 cargo clippy --locked --all-targets -- -D warnings
