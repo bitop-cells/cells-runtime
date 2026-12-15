@@ -86,6 +86,19 @@ at most the first 32 KiB of a regular file. Directory scans inspect at
 most 256 entries and return up to 128 safe names. A truncated listing
 can mean that the reader omitted an unsupported entry.
 
+## Resource measurements in the lab
+
+The optional `insights` build accepts a bounded `stats` request for one
+managed Cell and generation. The worker checks the local record, scratch
+disk and lease under the store lock. It asks systemd for the active unit's
+CPU time, memory and task count in one read with a 900 ms budget. A failed
+or incomplete read returns no measurement. The operation skips reconciliation
+and runs no guest command. Regular lease cleanup continues independently.
+
+The [Firecracker test](https://github.com/bitop-cells/cells-web#verify-cell-activity)
+uses Linux process counters in place of the systemd service's cgroup.
+These values have different scopes. Use the standard build for installation.
+
 ## Trusted compute internet profile
 
 The controller approves the runner. A second, independent worker policy

@@ -12,6 +12,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --quiet --features previews --bin cells-guest
 cargo test --locked --quiet --features member --bin cells-guest
 cargo test --locked --quiet --features previews --lib pilot::managed::preview_channel
+cargo test --locked --quiet --features insights --lib -- pilot::managed::measurement pilot::managed::insights
 cargo clippy --locked --all-targets --all-features -- -D warnings
 for script in managed/*.sh pilot/*.sh; do bash -n "$script"; done
 for init in managed/init pilot/init; do sh -n "$init"; done

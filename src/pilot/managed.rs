@@ -18,6 +18,10 @@ const GIB: u64 = 1 << 30;
 mod arm_pool;
 mod broker;
 mod connections;
+#[cfg(feature = "insights")]
+mod insights;
+#[cfg(feature = "insights")]
+mod measurement;
 #[cfg(any(feature = "previews", feature = "member"))]
 mod preview_channel;
 #[cfg(target_arch = "aarch64")]
@@ -774,6 +778,12 @@ pub fn dispatch(base: &Path, args: &[&str]) -> Result<Value> {
     }
     if let ["project-streams", keys @ ..] = args {
         return connections::streams(base, keys);
+    }
+    // One generation-bound observation never triggers host-wide cleanup.
+    // The supervisor still reconciles leases on its independent cadence.
+    #[cfg(feature = "insights")]
+    if let ["stats", reference, "bounded-v1"] = args {
+        return insights::sample(base, reference);
     }
     let health = sweep(base);
     let healthy = health.is_ok();
